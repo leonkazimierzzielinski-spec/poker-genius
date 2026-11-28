@@ -17,7 +17,7 @@ except ImportError:
         (10, 20), (15, 30), (20, 40), (30, 60), (40, 80),
         (50, 100), (60, 120), (75, 150), (100, 200),
     )
-    VALID_BUY_INS = (0.5, 2.0, 5.0, 10.0, 50.0)  # type: ignore[assignment]
+    VALID_BUY_INS = (0.5, 2.0, 10.0, 50.0)  # type: ignore[assignment]
     PlayerState = None  # type: ignore[misc, assignment]
     TableState = None  # type: ignore[misc, assignment]
 
@@ -31,7 +31,7 @@ from vision.anchor import (
     find_right_anchor,
 )
 from vision.card_recognizer import CardRecognizer
-from vision.ocr import DigitOCR, detect_hero_actions
+from vision.ocr import DigitOCR, _mask_white_stack_text, detect_hero_actions
 
 
 def infer_buy_in(
@@ -104,9 +104,12 @@ class VisionPipeline:
 
         self.card_recognizer = CardRecognizer(threshold=card_threshold)
         self.digit_ocr = DigitOCR(threshold=ocr_threshold)
-        self._table_signatures: dict[str, np.ndarray] = {}
+        self._table_signatures: dict[str, tuple[np.ndarray | None, np.ndarray | None]] = {}
         self._table_last_seen: dict[str, int] = {}
         self._table_counter: int = 0
+        self._active_resolved_table_id: str | None = None
+        self._pending_table_switch: tuple[str, int] | None = None
+        self._pending_new_sig: tuple[np.ndarray | None, np.ndarray | None] | None = None
         self._last_anchor_scale: float | None = None
         self.last_evicted_table_id: str | None = None
         self._last_canonical_table: np.ndarray | None = None
@@ -266,6 +269,71 @@ class VisionPipeline:
             return cv2.resize(canvas, (CW, CH), interpolation=interp)
         return canvas
 
+    @staticmethod
+    def _extract_nick_signature(crop: np.ndarray) -> np.ndarray | None:
+        """Extract normalized binary signature for an opponent nickname ROI, immune to colored timer bars."""
+        if crop is None or crop.size == 0:
+            return None
+        gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY) if crop.ndim == 3 else crop
+        if float(np.std(gray)) < 6.0:
+            return None
+        p50 = float(np.percentile(gray, 50))
+        p98 = float(np.percentile(gray, 98))
+        if (p98 - p50) < 20.0:
+            return None
+
+        if crop.ndim == 3:
+            cleaned = _mask_white_stack_text(crop)
+            gray_c = cv2.cvtColor(cleaned, cv2.COLOR_BGR2GRAY)
+            if float(np.percentile(gray_c, 98)) < 110.0 or float(np.std(gray_c)) < 6.0:
+                return None
+        else:
+            gray_c = gray
+
+        _otsu, bin_nick = cv2.threshold(gray_c, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+        white_ratio = float(np.mean(bin_nick > 127))
+        if white_ratio < 0.01 or white_ratio > 0.85:
+            return None
+        return cv2.resize(bin_nick, (48, 16), interpolation=cv2.INTER_AREA).astype(np.float32)
+
+    @staticmethod
+    def _nick_similarity(sig_a: np.ndarray, sig_b: np.ndarray) -> float:
+        """Compute normalized cross-correlation between two nickname signatures."""
+        if sig_a.shape != sig_b.shape:
+            sig_a = cv2.resize(sig_a, (sig_b.shape[1], sig_b.shape[0]))
+        res = cv2.matchTemplate(sig_a, sig_b, cv2.TM_CCOEFF_NORMED)
+        return float(res[0][0])
+
+    def compute_opponents_signature(
+        self, table_image: np.ndarray, effective_rect: tuple[int, int, int, int] | None = None
+    ) -> tuple[np.ndarray | None, np.ndarray | None]:
+        """Compute normalized (sig_s1, sig_s2) signatures of Seat 1 and Seat 2 opponent nicknames.
+
+        Returns (None, None) or partial (sig, None)/(None, sig) when seats are empty/occluded.
+        """
+        if table_image is None or table_image.size == 0:
+            return (None, None)
+        if effective_rect is not None:
+            tx, ty, tw, th = effective_rect
+        else:
+            th, tw = table_image.shape[:2]
+            tx, ty = 0, 0
+
+        fh, fw = table_image.shape[:2]
+        y1 = max(0, ty + int(0.220 * th))
+        y2 = min(fh, ty + int(0.265 * th))
+        x1_l = max(0, tx + int(0.260 * tw))
+        x1_r = min(fw, tx + int(0.380 * tw))
+        x2_l = max(0, tx + int(0.620 * tw))
+        x2_r = min(fw, tx + int(0.740 * tw))
+
+        s1 = table_image[y1:y2, x1_l:x1_r] if (y2 > y1 and x1_r > x1_l) else None
+        s2 = table_image[y1:y2, x2_l:x2_r] if (y2 > y1 and x2_r > x2_l) else None
+
+        sig_s1 = self._extract_nick_signature(s1) if s1 is not None else None
+        sig_s2 = self._extract_nick_signature(s2) if s2 is not None else None
+        return (sig_s1, sig_s2)
+
     def resolve_table_id(
         self,
         frame: np.ndarray,
@@ -273,84 +341,127 @@ class VisionPipeline:
         default_table_id: str = "table_1",
         has_anchor: bool = True,
     ) -> str:
-        """Resolve table_id based on top-left game ID region signature.
+        """Resolve table_id based on Seat 1 and Seat 2 opponent nicknames with 2-frame debounce.
 
         Supports dynamic allocation of up to 6 tables (table_1, table_2, ... table_6)
-        with LRU eviction, avoiding collision across multiple tournaments in one session.
+        with LRU eviction and seamless 3-max -> Heads-Up continuity.
         """
+        fallback_tid = self._active_resolved_table_id or default_table_id
         if not has_anchor or table_rect is None or frame is None or frame.size == 0:
-            return default_table_id
+            return fallback_tid
 
-        tx, ty, tw, th = table_rect
-        gx1 = max(0, tx + int(tw * 0.045))
-        gx2 = min(frame.shape[1], tx + int(tw * 0.185))
-        gy1 = max(0, ty + int(th * 0.055))
-        gy2 = min(frame.shape[0], ty + int(th * 0.092))
-
-        if gx2 <= gx1 or gy2 <= gy1:
-            return default_table_id
-
-        crop = frame[gy1:gy2, gx1:gx2]
-        if float(np.std(crop)) < 5.0:
-            return default_table_id
-
-        gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
-        _otsu, bin_h = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-        sig = bin_h.astype(np.float32)
+        sig_s1, sig_s2 = self.compute_opponents_signature(frame, effective_rect=table_rect)
+        if sig_s1 is None and sig_s2 is None:
+            return fallback_tid
 
         self._table_counter += 1
 
-        best_id = None
+        # First table seen: register immediately as table_1
+        if not self._table_signatures:
+            self._table_signatures["table_1"] = (sig_s1, sig_s2)
+            self._table_last_seen["table_1"] = self._table_counter
+            self._active_resolved_table_id = "table_1"
+            self._pending_table_switch = None
+            self._pending_new_sig = None
+            return "table_1"
+
+        best_id: str | None = None
         best_score = -1.0
-        for tid, saved_sig in self._table_signatures.items():
-            if sig.shape != saved_sig.shape:
-                cur_sig = cv2.resize(sig, (saved_sig.shape[1], saved_sig.shape[0]))
+        for tid, (saved_s1, saved_s2) in self._table_signatures.items():
+            if sig_s1 is not None and sig_s2 is not None:
+                if saved_s1 is not None and saved_s2 is not None:
+                    sc1 = self._nick_similarity(sig_s1, saved_s1)
+                    sc2 = self._nick_similarity(sig_s2, saved_s2)
+                    avg_sc = (sc1 + sc2) / 2.0
+                    if (sc1 >= 0.78 and sc2 >= 0.78) or (avg_sc >= 0.82 and sc1 >= 0.70 and sc2 >= 0.70):
+                        if avg_sc > best_score:
+                            best_score = avg_sc
+                            best_id = tid
+                elif saved_s1 is not None:
+                    sc1 = self._nick_similarity(sig_s1, saved_s1)
+                    if sc1 >= 0.82 and sc1 > best_score:
+                        best_score = sc1
+                        best_id = tid
+                elif saved_s2 is not None:
+                    sc2 = self._nick_similarity(sig_s2, saved_s2)
+                    if sc2 >= 0.82 and sc2 > best_score:
+                        best_score = sc2
+                        best_id = tid
             else:
-                cur_sig = sig
-            res = cv2.matchTemplate(cur_sig, saved_sig, cv2.TM_CCOEFF_NORMED)
-            score = float(res[0][0])
-            if score > best_score:
-                best_score = score
-                best_id = tid
+                # Only 1 opponent nickname visible (e.g. Heads-Up or Fold badge on other seat)
+                vis_sig = sig_s1 if sig_s1 is not None else sig_s2
+                saved_slot = saved_s1 if sig_s1 is not None else saved_s2
+                if vis_sig is not None and saved_slot is not None:
+                    sc = self._nick_similarity(vis_sig, saved_slot)
+                    if sc >= 0.82 and sc > best_score:
+                        best_score = sc
+                        best_id = tid
 
-        if best_id is not None and best_score >= 0.90:
-            self._table_last_seen[best_id] = self._table_counter
-            return best_id
+        if best_id is not None:
+            if best_id == self._active_resolved_table_id:
+                self._pending_table_switch = None
+                self._pending_new_sig = None
+                self._table_last_seen[best_id] = self._table_counter
+                # Fill in any missing slot if previously partial
+                old_s1, old_s2 = self._table_signatures[best_id]
+                self._table_signatures[best_id] = (
+                    old_s1 if old_s1 is not None else sig_s1,
+                    old_s2 if old_s2 is not None else sig_s2,
+                )
+                return best_id
 
-        # Allocate new table ID if below capacity
+            if self._pending_table_switch is not None and self._pending_table_switch[0] == best_id:
+                cnt = self._pending_table_switch[1] + 1
+            else:
+                cnt = 1
+            self._pending_table_switch = (best_id, cnt)
+            self._pending_new_sig = None
+            if cnt >= 2:
+                self._active_resolved_table_id = best_id
+                self._pending_table_switch = None
+                self._table_last_seen[best_id] = self._table_counter
+                old_s1, old_s2 = self._table_signatures[best_id]
+                self._table_signatures[best_id] = (
+                    old_s1 if old_s1 is not None else sig_s1,
+                    old_s2 if old_s2 is not None else sig_s2,
+                )
+                return best_id
+            return fallback_tid
+
+        # Unmatched signature -> 2-frame debounce before allocating/evicting table
+        same_pending_new = False
+        if self._pending_table_switch is not None and self._pending_table_switch[0] == "__NEW__" and self._pending_new_sig is not None:
+            ps1, ps2 = self._pending_new_sig
+            checks = []
+            if sig_s1 is not None and ps1 is not None:
+                checks.append(self._nick_similarity(sig_s1, ps1) >= 0.75)
+            if sig_s2 is not None and ps2 is not None:
+                checks.append(self._nick_similarity(sig_s2, ps2) >= 0.75)
+            same_pending_new = bool(checks) and all(checks)
+
+        cnt = (self._pending_table_switch[1] + 1) if same_pending_new else 1
+        self._pending_table_switch = ("__NEW__", cnt)
+        self._pending_new_sig = (sig_s1, sig_s2)
+        if cnt < 2:
+            return fallback_tid
+
+        self._pending_table_switch = None
+        self._pending_new_sig = None
+
         max_tables = 6
         if len(self._table_signatures) < max_tables:
             new_id = f"table_{len(self._table_signatures) + 1}"
-            self._table_signatures[new_id] = sig
+            self._table_signatures[new_id] = (sig_s1, sig_s2)
             self._table_last_seen[new_id] = self._table_counter
+            self._active_resolved_table_id = new_id
             return new_id
         else:
-            # Evict least recently seen table
             lru_id = min(self._table_last_seen.items(), key=lambda item: item[1])[0]
             self.last_evicted_table_id = lru_id
-            self._table_signatures[lru_id] = sig
+            self._table_signatures[lru_id] = (sig_s1, sig_s2)
             self._table_last_seen[lru_id] = self._table_counter
+            self._active_resolved_table_id = lru_id
             return lru_id
-
-    def compute_opponents_signature(
-        self, table_image: np.ndarray, effective_rect: tuple[int, int, int, int] | None = None
-    ) -> np.ndarray | None:
-        """Compute compact binary/grayscale signature of Seat 1 and Seat 2 opponent nickname/avatar areas.
-
-        Used to differentiate tournaments across hands without relying on volatile hand ID headers.
-        """
-        if table_image is None or table_image.size == 0:
-            return None
-        CW, CH = self.canonical_table_size
-        s1 = table_image[int(0.20 * CH) : int(0.28 * CH), int(0.25 * CW) : int(0.38 * CW)]
-        s2 = table_image[int(0.20 * CH) : int(0.28 * CH), int(0.62 * CW) : int(0.75 * CW)]
-        if s1.size == 0 or s2.size == 0:
-            return None
-        combined = np.hstack([s1, s2])
-        gray = cv2.cvtColor(combined, cv2.COLOR_BGR2GRAY)
-        sig = cv2.resize(gray, (64, 16), interpolation=cv2.INTER_AREA)
-        norm_sig = cv2.equalizeHist(sig).astype(np.float32)
-        return norm_sig
 
     def process_frame(
         self,
@@ -585,7 +696,10 @@ class VisionPipeline:
                     stack = 0
                     is_all_in_badge = True
                 else:
-                    stack = self.digit_ocr.read_int(rois[stack_key])
+                    try:
+                        stack = self.digit_ocr.read_int(rois[stack_key], strip_colored_bg=True)
+                    except TypeError:
+                        stack = self.digit_ocr.read_int(rois[stack_key])
 
             current_bet = 0
             if bet_key in rois:

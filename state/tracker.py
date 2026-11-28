@@ -282,6 +282,8 @@ class TableTracker:
         prev_dealer = next(
             (sid for sid, p in self.prev_state.players.items() if p.is_dealer), None
         )
+        if prev_dealer is None:
+            prev_dealer = self.current_hand.get("dealer_seat")
         curr_dealer = next((sid for sid, p in state.players.items() if p.is_dealer), None)
         dealer_changed = (
             prev_dealer is not None and curr_dealer is not None and prev_dealer != curr_dealer
@@ -340,7 +342,13 @@ class TableTracker:
             and stack_shifted
         )
 
-        is_new_hand = hero_cards_changed or dealer_changed or street_reset or pot_reset_new_hand
+        dealer_preflop_reset = bool(
+            dealer_changed
+            and curr_real_st == "PREFLOP"
+            and (curr_pot <= sb_v + bb_v or curr_pot < prev_pot)
+        )
+
+        is_new_hand = hero_cards_changed or dealer_changed or street_reset or pot_reset_new_hand or dealer_preflop_reset
 
         if is_new_hand:
             self.hand_number += 1

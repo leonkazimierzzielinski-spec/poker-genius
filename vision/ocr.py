@@ -8,6 +8,35 @@ import cv2
 import numpy as np
 
 
+def _has_purple_timer_bg(roi: np.ndarray) -> bool:
+    """Detect whether the ROI contains a high-saturation purple timer bar (#8b5cf6)."""
+    if roi is None or roi.size == 0 or roi.ndim != 3:
+        return False
+    hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+    purple = (
+        (hsv[:, :, 0] >= 115)
+        & (hsv[:, :, 0] <= 165)
+        & (hsv[:, :, 1] >= 110)
+        & (hsv[:, :, 2] >= 130)
+    )
+    return float(np.mean(purple)) >= 0.08
+
+
+def _mask_white_stack_text(roi: np.ndarray) -> np.ndarray:
+    """Suppress colored timer/background overlays (e.g. #8b5cf6 purple bar) while preserving white/dimmed digits."""
+    if roi is None or roi.size == 0 or roi.ndim != 3:
+        return roi
+    hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+    s_ch = hsv[:, :, 1]
+    min_bgr = np.min(roi, axis=2)
+    colored_mask = (s_ch > 85) & (min_bgr < 160)
+    if not np.any(colored_mask):
+        return roi
+    cleaned = roi.copy()
+    cleaned[colored_mask] = (26, 26, 26)
+    return cleaned
+
+
 class DigitOCR:
     """Lightweight template-matching based digit OCR for numbers and blinds."""
 
@@ -172,13 +201,22 @@ class DigitOCR:
         res.extend(self._split_wide_box(right, bin_img))
         return res
 
-    def read_int(self, roi: np.ndarray) -> int | None:
+    def read_int(self, roi: np.ndarray, strip_colored_bg: bool = False) -> int | None:
         """Extract and recognize an integer from the ROI.
 
         Returns int value or None if digits could not be reliably recognized.
         """
         if not self.templates:
             return None
+
+        if strip_colored_bg and roi is not None and roi.ndim == 3:
+            if _has_purple_timer_bg(roi):
+                roi = _mask_white_stack_text(roi)
+            else:
+                res_raw = self.read_int(roi, strip_colored_bg=False)
+                if res_raw is not None:
+                    return res_raw
+                roi = _mask_white_stack_text(roi)
 
         bin_img = self._prepare_binary_image(roi, min_p98=80.0, min_contrast=40.0)
         if bin_img is None:

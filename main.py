@@ -1431,7 +1431,7 @@ def processing_loop(
                         table_id=table_id,
                         timestamp_ms=now_ms,
                         table_rect=table_rect,
-                        allow_table_resolution=False,
+                        allow_table_resolution=(len(table_jobs) == 1 and table_id == "table_1"),
                         has_anchor=has_anchor,
                     )
                 except Exception:

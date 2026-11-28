@@ -1,5 +1,27 @@
 # Poker Genius — Dziennik Postępu Prac (Progress Log)
 
+## V19.1 — Hotfixy z Gry na Żywo: OCR Fioletowego Paska Czasu, Usunięcie `$5`, Identyfikacja Stołów po Nickach Rywali i Czysty Reset `NEW_HAND` (`feature/v19-strategy-gtopen`, 2026-11-28)
+
+### 1. Wdrożone poprawki
+1. **Odporność OCR stacka na fioletowy pasek czasu (`vision/ocr.py`, `vision/pipeline.py`, `state/validator.py`):**
+   - Dodano `_has_purple_timer_bg()` oraz `_mask_white_stack_text()` (wycinanie tła o wysokiej saturacji `S > 85, min(B,G,R) < 160` z zachowaniem białych i przyciemnionych cyfr).
+   - `DigitOCR.read_int(..., strip_colored_bg=True)` używane dla `seat_0_stack`, `seat_1_stack`, `seat_2_stack`: przy wykryciu paska `#8b5cf6` od razu maskuje tło, a w pozostałych przypadkach stosuje maskowanie jako bezpieczny fallback (bez pogarszania odczytów `0.54x`).
+   - W `StateValidator.validate()` rozdzielono błąd dla `len(none_stack_players) == 1 and len(valid_players) == 2 and not is_valid_conservation` na czytelny komunikat `Chip conservation failed (HU): ... != 900`.
+2. **Usunięcie nieistniejącego buy-inu `$5` (`core/constants.py`, `vision/pipeline.py`):**
+   - Zaktualizowano `VALID_BUY_INS = (0.5, 2.0, 10.0, 50.0)`, dzięki czemu pula `$10` bez OCR klasyfikuje się poprawnie jako `$2.0` (`5x`).
+3. **Rozróżnianie przeskakujących stołów w jednym oknie po nickach rywali (`vision/pipeline.py`, `main.py`):**
+   - Przebudowano `compute_opponents_signature()` na parę znormalizowanych sygnatur `(sig_s1, sig_s2)` z obszarów nicków Seat 1 i Seat 2 (odporną na fioletowy pasek czasu, zwracającą `None` dla pustych/zasłoniętych miejsc).
+   - Przebudowano `resolve_table_id()` na dopasowanie po nickach rywali z **2-klatkowym debounce**, ciągłością 3-max → Heads-Up (dopasowanie po jednym widocznym nicku `>= 0.82`) oraz ochroną przed pustymi/animowanymi klatkami.
+   - W `main.py` włączono `allow_table_resolution=(len(table_jobs) == 1 and table_id == "table_1")`, rozdzielając trackery, walidator blindów, locki decyzji i buy-in per `resolved_tid`.
+4. **Czystszy reset `NEW_HAND` w `TableTracker` (`state/tracker.py`):**
+   - Dodano fallback `self.current_hand.get("dealer_seat")` dla `prev_dealer` oraz warunek `dealer_preflop_reset` dla zmiany dealera na preflopie przy puli blindów / spadku puli, nawet gdy poprzednie karty Hero były puste (`[]`).
+
+### 2. Testy i weryfikacja
+- Dodano 4 nowe testy jednostkowe (`test_stack_ocr_purple_timer_split`, `test_infer_buy_in_no_5_dollar_stake`, `test_resolve_table_id_by_opponents_and_heads_up`, `test_tracker_new_hand_on_dealer_change_without_prev_cards`).
+- Pełny wynik `pytest -v tests/`: **177 passed in 6.51s (100% sukcesu)**.
+
+---
+
 ## V19 — Rozszerzenie Strategii GTOpen (10 Spotów × 49 Flopów × 3 Węzły) i Preflop 12–20 BB (`feature/v19-strategy-gtopen`, 2026-11-27)
 
 ### 1. Wdrożone zmiany

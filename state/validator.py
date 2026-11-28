@@ -74,6 +74,8 @@ class StateValidator:
             ):
                 if not has_negative_chips:
                     pass
+            elif len(none_stack_players) == 1 and len(valid_players) == 2 and not is_valid_conservation:
+                errors.append(f"Chip conservation failed (HU): {sum_pot_stacks} != {self.total_chips}")
             else:
                 errors.append("Missing stack reading")
 

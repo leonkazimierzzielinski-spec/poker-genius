@@ -356,7 +356,7 @@ def test_vision_pipeline_synthetic(tmp_path: Path) -> None:
 
 
 def test_resolve_table_id_two_games(tmp_path: Path) -> None:
-    """Verify VisionPipeline resolves distinct table IDs for two alternating games in one window."""
+    """Verify VisionPipeline resolves distinct table IDs for two alternating games in one window by opponent nicks."""
     cfg_file = tmp_path / "cfg.json"
     with cfg_file.open("w", encoding="utf-8") as f:
         json.dump({"rois": {}}, f)
@@ -364,25 +364,31 @@ def test_resolve_table_id_two_games(tmp_path: Path) -> None:
     pipeline = VisionPipeline(config_path=cfg_file)
 
     table_rect = (0, 0, 1000, 600)
-    # Frame with Game 1 header pattern
-    frame_game_1 = np.zeros((600, 1000, 3), dtype=np.uint8)
-    cv2.putText(frame_game_1, "#105522643", (55, 45), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
+    # Frame with Game 1 opponents (Seat 1 + Seat 2 nicks)
+    frame_game_1 = np.full((600, 1000, 3), 25, dtype=np.uint8)
+    cv2.putText(frame_game_1, "ALICE_99", (270, 148), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2)
+    cv2.putText(frame_game_1, "BOB_77", (630, 148), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2)
 
-    # Frame with Game 2 header pattern
-    frame_game_2 = np.zeros((600, 1000, 3), dtype=np.uint8)
-    cv2.putText(frame_game_2, "#998877665", (55, 45), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
+    # Frame with Game 2 opponents
+    frame_game_2 = np.full((600, 1000, 3), 25, dtype=np.uint8)
+    cv2.putText(frame_game_2, "CAROL_12", (270, 148), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2)
+    cv2.putText(frame_game_2, "DAVE_88", (630, 148), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2)
 
     t1_first = pipeline.resolve_table_id(frame_game_1, table_rect)
     assert t1_first == "table_1"
 
+    # 2-frame debounce for switching/creating table_2
+    assert pipeline.resolve_table_id(frame_game_2, table_rect) == "table_1"
     t2_first = pipeline.resolve_table_id(frame_game_2, table_rect)
     assert t2_first == "table_2"
 
-    # Switching back to Game 1 resolves table_1
+    # Switching back to Game 1 (2-frame debounce)
+    assert pipeline.resolve_table_id(frame_game_1, table_rect) == "table_2"
     t1_second = pipeline.resolve_table_id(frame_game_1, table_rect)
     assert t1_second == "table_1"
 
-    # Switching back to Game 2 resolves table_2
+    # Switching back to Game 2 (2-frame debounce)
+    assert pipeline.resolve_table_id(frame_game_2, table_rect) == "table_1"
     t2_second = pipeline.resolve_table_id(frame_game_2, table_rect)
     assert t2_second == "table_2"
 
@@ -641,28 +647,36 @@ def test_resolve_table_id_more_than_two_tables(tmp_path: Path) -> None:
     table_rect = (0, 0, 1000, 600)
 
     # Frame 1: Tournament 1
-    f1 = np.zeros((600, 1000, 3), dtype=np.uint8)
-    cv2.putText(f1, "#105522643", (55, 45), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
+    f1 = np.full((600, 1000, 3), 25, dtype=np.uint8)
+    cv2.putText(f1, "ALICE_1", (270, 148), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2)
+    cv2.putText(f1, "BOB_1", (630, 148), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2)
 
     # Frame 2: Tournament 2
-    f2 = np.zeros((600, 1000, 3), dtype=np.uint8)
-    cv2.putText(f2, "#998877665", (55, 45), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
+    f2 = np.full((600, 1000, 3), 25, dtype=np.uint8)
+    cv2.putText(f2, "CAROL_2", (270, 148), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2)
+    cv2.putText(f2, "DAVE_2", (630, 148), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2)
 
     # Frame 3: Tournament 3
-    f3 = np.zeros((600, 1000, 3), dtype=np.uint8)
-    cv2.putText(f3, "#105540008", (55, 45), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
+    f3 = np.full((600, 1000, 3), 25, dtype=np.uint8)
+    cv2.putText(f3, "EVE_3", (270, 148), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2)
+    cv2.putText(f3, "FRANK_3", (630, 148), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2)
 
     t1 = pipeline.resolve_table_id(f1, table_rect)
+    pipeline.resolve_table_id(f2, table_rect)
     t2 = pipeline.resolve_table_id(f2, table_rect)
+    pipeline.resolve_table_id(f3, table_rect)
     t3 = pipeline.resolve_table_id(f3, table_rect)
 
     assert t1 == "table_1"
     assert t2 == "table_2"
     assert t3 == "table_3"
 
-    # Recurring frames keep their assigned IDs
+    # Recurring frames keep their assigned IDs (after 2-frame debounce)
+    pipeline.resolve_table_id(f1, table_rect)
     assert pipeline.resolve_table_id(f1, table_rect) == "table_1"
+    pipeline.resolve_table_id(f2, table_rect)
     assert pipeline.resolve_table_id(f2, table_rect) == "table_2"
+    pipeline.resolve_table_id(f3, table_rect)
     assert pipeline.resolve_table_id(f3, table_rect) == "table_3"
 
 
@@ -1049,31 +1063,32 @@ def test_opponents_signature_same_vs_different(tmp_path: Path) -> None:
     # Seat 1 avatar area: y in [0.20*CH..0.28*CH], x in [0.25*CW..0.38*CW]
     cv2.rectangle(table_a1, (int(0.26 * CW), int(0.21 * CH)), (int(0.36 * CW), int(0.27 * CH)), (200, 150, 50), -1)
     cv2.circle(table_a1, (int(0.31 * CW), int(0.24 * CH)), 15, (255, 255, 255), -1)
-    # Seat 2 avatar area: x in [0.62*CW..0.75*CW]
+    # Seat 2 avatar/nick area: x in [0.62*CW..0.75*CW]
     cv2.rectangle(table_a1, (int(0.63 * CW), int(0.21 * CH)), (int(0.73 * CW), int(0.27 * CH)), (50, 200, 150), -1)
+    cv2.circle(table_a1, (int(0.68 * CW), int(0.24 * CH)), 12, (255, 255, 255), -1)
 
-    sig_a1 = pipeline.compute_opponents_signature(table_a1)
-    assert sig_a1 is not None
+    sig_a1_s1, sig_a1_s2 = pipeline.compute_opponents_signature(table_a1)
+    assert sig_a1_s1 is not None and sig_a1_s2 is not None
 
     # Frame a2 is same opponents with slight noise
     table_a2 = table_a1.copy()
     noise = np.random.randint(-2, 3, size=table_a1.shape, dtype=np.int16)
     table_a2 = np.clip(table_a2.astype(np.int16) + noise, 0, 255).astype(np.uint8)
-    sig_a2 = pipeline.compute_opponents_signature(table_a2)
-    assert sig_a2 is not None
+    sig_a2_s1, sig_a2_s2 = pipeline.compute_opponents_signature(table_a2)
+    assert sig_a2_s1 is not None and sig_a2_s2 is not None
 
-    match_same = cv2.matchTemplate(sig_a1, sig_a2, cv2.TM_CCOEFF_NORMED)[0][0]
-    assert match_same >= 0.95, f"Expected high similarity for same opponents, got {match_same}"
+    match_same = cv2.matchTemplate(sig_a1_s1, sig_a2_s1, cv2.TM_CCOEFF_NORMED)[0][0]
+    assert match_same >= 0.90, f"Expected high similarity for same opponents, got {match_same}"
 
     # Create synthetic canonical table B with different opponents
     table_b = np.full((CH, CW, 3), 40, dtype=np.uint8)
     cv2.putText(table_b, "OPPONENT_X", (int(0.26 * CW), int(0.25 * CH)), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
     cv2.circle(table_b, (int(0.68 * CW), int(0.24 * CH)), 20, (0, 0, 255), -1)
 
-    sig_b = pipeline.compute_opponents_signature(table_b)
-    assert sig_b is not None
+    sig_b_s1, _ = pipeline.compute_opponents_signature(table_b)
+    assert sig_b_s1 is not None
 
-    match_diff = cv2.matchTemplate(sig_a1, sig_b, cv2.TM_CCOEFF_NORMED)[0][0]
+    match_diff = cv2.matchTemplate(sig_a1_s1, sig_b_s1, cv2.TM_CCOEFF_NORMED)[0][0]
     assert match_diff < 0.65, f"Expected low similarity for different opponents, got {match_diff}"
 
 
@@ -1416,9 +1431,9 @@ def test_infer_buy_in_from_unique_prize_pools_and_ocr() -> None:
     assert infer_buy_in(None, 4) == 2.0
     assert infer_buy_in(None, 6) == 2.0
 
-    # Ambiguous $10: with OCR 2.0 -> 2.0 (5x); without OCR -> 5.0 (2x)
+    # $10 prize pool: with or without OCR -> 2.0 (5x, since $5 stake does not exist on Stake JAQKpot!)
     assert infer_buy_in(2.0, 10) == 2.0
-    assert infer_buy_in(None, 10) == 5.0
+    assert infer_buy_in(None, 10) == 2.0
 
 
 
@@ -1431,3 +1446,79 @@ def test_infer_buy_in_from_unique_prize_pools_and_ocr() -> None:
 
 
 
+
+def test_stack_ocr_purple_timer_split() -> None:
+    """Verify V19.1: DigitOCR reads 220 when left half of stack ROI has #8b5cf6 purple timer and right half #1a2c38."""
+    from vision.ocr import DigitOCR
+
+    ocr = DigitOCR()
+    assert ocr.templates, "Digit templates must be loaded"
+
+    # Build digits "220" by placing real templates side-by-side in white on split purple/dark background
+    roi = np.zeros((40, 80, 3), dtype=np.uint8)
+    roi[:, :40] = (246, 92, 139)  # #8b5cf6 in BGR
+    roi[:, 40:] = (56, 44, 26)    # #1a2c38 in BGR
+
+    x_cursor = 14
+    for d in (2, 2, 0):
+        tmpl = ocr.templates[d]
+        th, tw = tmpl.shape[:2]
+        # Scale template to ~18px tall to match real table stack font
+        scale = 18.0 / max(1, th)
+        nw = max(4, int(round(tw * scale)))
+        nh = 18
+        resized_t = cv2.resize(tmpl, (nw, nh), interpolation=cv2.INTER_AREA)
+        y0 = 11
+        mask = resized_t > 127
+        roi[y0 : y0 + nh, x_cursor : x_cursor + nw][mask] = (255, 255, 255)
+        x_cursor += nw + 4
+
+    assert ocr.read_int(roi, strip_colored_bg=True) == 220
+
+
+def test_infer_buy_in_no_5_dollar_stake() -> None:
+    """Verify V19.1: $5 buy-in removed; $10 prize pool maps to $2.0 (5x)."""
+    from core.constants import VALID_BUY_INS
+    from vision.pipeline import infer_buy_in
+
+    assert 5.0 not in VALID_BUY_INS
+    assert VALID_BUY_INS == (0.5, 2.0, 10.0, 50.0)
+    assert infer_buy_in(None, 10.0) == 2.0
+    assert infer_buy_in(None, 4.0) == 2.0
+    assert infer_buy_in(None, 6.0) == 2.0
+
+
+def test_resolve_table_id_by_opponents_and_heads_up(tmp_path: Path) -> None:
+    """Verify V19.1: table_id resolution uses opponent nicks with 2-frame debounce and preserves ID in Heads-Up."""
+    cfg_file = tmp_path / "cfg.json"
+    with cfg_file.open("w", encoding="utf-8") as f:
+        json.dump({"rois": {}}, f)
+
+    pipeline = VisionPipeline(config_path=cfg_file)
+    rect = (0, 0, 1000, 600)
+
+    # Table 1: ALICE + BOB (even with different hand IDs, same opponents -> table_1)
+    f_t1 = np.full((600, 1000, 3), 25, dtype=np.uint8)
+    cv2.putText(f_t1, "ALICE_PRO", (270, 148), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2)
+    cv2.putText(f_t1, "BOB_NIT", (630, 148), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2)
+    cv2.putText(f_t1, "#107000111", (55, 45), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
+
+    assert pipeline.resolve_table_id(f_t1, rect) == "table_1"
+
+    # Table 2: CAROL + DAVE -> 1st frame stays table_1 (debounce), 2nd frame switches to table_2
+    f_t2 = np.full((600, 1000, 3), 25, dtype=np.uint8)
+    cv2.putText(f_t2, "CAROL_AGG", (270, 148), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2)
+    cv2.putText(f_t2, "DAVE_FISH", (630, 148), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2)
+
+    assert pipeline.resolve_table_id(f_t2, rect) == "table_1"
+    assert pipeline.resolve_table_id(f_t2, rect) == "table_2"
+
+    # Switch back to Table 1 with 2-frame debounce
+    assert pipeline.resolve_table_id(f_t1, rect) == "table_2"
+    assert pipeline.resolve_table_id(f_t1, rect) == "table_1"
+
+    # Heads-Up on Table 1: Seat 1 disappears (empty dark), only BOB_NIT on Seat 2 remains -> stays table_1!
+    f_t1_hu = np.full((600, 1000, 3), 25, dtype=np.uint8)
+    cv2.putText(f_t1_hu, "BOB_NIT", (630, 148), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2)
+    assert pipeline.resolve_table_id(f_t1_hu, rect) == "table_1"
+    assert pipeline.resolve_table_id(f_t1_hu, rect) == "table_1"

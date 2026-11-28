@@ -152,12 +152,20 @@ def test_validator_missing_stack_and_negative_chips() -> None:
     """Check validation failures for missing stacks, negative stacks/bets, or invalid blinds."""
     validator = StateValidator()
 
-    # Missing stack reading (None)
+    # Single missing stack (or HU conservation mismatch)
     state_missing = create_dummy_table_state()
     state_missing.players[1].stack = None
     is_valid, errors = validator.validate(state_missing)
     assert is_valid is False
-    assert "Missing stack reading" in errors
+    assert any(e.startswith("Chip conservation failed (HU):") for e in errors)
+
+    # Two missing stacks -> Missing stack reading
+    state_missing2 = create_dummy_table_state()
+    state_missing2.players[1].stack = None
+    state_missing2.players[2].stack = None
+    is_valid_m2, errors_m2 = validator.validate(state_missing2)
+    assert is_valid_m2 is False
+    assert "Missing stack reading" in errors_m2
 
     # Negative pot / chips
     state_neg = create_dummy_table_state(pot=-10)
@@ -396,7 +404,7 @@ def test_validator_heads_up_valid_sum_900() -> None:
 
     is_valid2, errors2 = validator.validate(state_hu_invalid)
     assert is_valid2 is False
-    assert "Missing stack reading" in errors2
+    assert any(e.startswith("Chip conservation failed (HU):") for e in errors2)
 
 
 def test_validator_all_in_stack_none_valid() -> None:
@@ -453,7 +461,7 @@ def test_validator_all_in_stack_none_valid() -> None:
     )
     is_valid_c, errors_c = validator.validate(state_corrupted)
     assert is_valid_c is False
-    assert "Missing stack reading" in errors_c
+    assert any(e.startswith("Chip conservation failed (HU):") for e in errors_c)
 
 
 def test_tracker_waiting_for_turn_to_preflop_no_fake_new_hand() -> None:
@@ -2050,3 +2058,57 @@ def test_tracker_ignores_river_showdown_pot_sweep_bet():
         if e.get("seat_id") == 1 and e.get("street") == "RIVER" and e.get("action") in ("RAISE", "ALL-IN", "BET")
     ]
     assert len(opp_bets) == 0
+
+def test_tracker_new_hand_on_dealer_change_without_prev_cards():
+    from core.contracts import PlayerState, TableState
+    from state.tracker import TableTracker
+
+    tracker = TableTracker("table_1")
+    # Hand 1: Hero cards were NOT read ([]), Seat 0 is dealer, pot=60, Hero called 40
+    st1 = TableState(
+        table_id="table_1",
+        timestamp_ms=1000,
+        prize_pool=4.0,
+        small_blind=10,
+        big_blind=20,
+        pot=60,
+        hero_cards=[],
+        board_cards=[],
+        street="PREFLOP",
+        is_hero_turn=False,
+        available_actions=[],
+        is_valid=True,
+        players={
+            0: PlayerState(seat_id=0, stack=260, current_bet=40, is_dealer=True, is_active=True),
+            1: PlayerState(seat_id=1, stack=290, current_bet=10, is_dealer=False, is_active=True),
+            2: PlayerState(seat_id=2, stack=290, current_bet=10, is_dealer=False, is_active=True),
+        },
+    )
+    tracker.update(st1)
+    assert tracker.current_hand["players"][0]["invested_total"] == 40
+    assert len(tracker.current_hand["action_log"]) >= 1
+
+    # Hand 2: Dealer moved to Seat 1, pot=30 (blinds), Hero cards still [] -> MUST trigger NEW_HAND and clean log!
+    st2 = TableState(
+        table_id="table_1",
+        timestamp_ms=2500,
+        prize_pool=4.0,
+        small_blind=10,
+        big_blind=20,
+        pot=30,
+        hero_cards=[],
+        board_cards=[],
+        street="PREFLOP",
+        is_hero_turn=True,
+        available_actions=["FOLD", "CALL", "RAISE"],
+        is_valid=True,
+        players={
+            0: PlayerState(seat_id=0, stack=260, current_bet=0, is_dealer=False, is_active=True),
+            1: PlayerState(seat_id=1, stack=320, current_bet=10, is_dealer=True, is_active=True),
+            2: PlayerState(seat_id=2, stack=290, current_bet=20, is_dealer=False, is_active=True),
+        },
+    )
+    _, events = tracker.update(st2)
+    assert any(e.event_type == "NEW_HAND" for e in events)
+    assert tracker.current_hand["players"][0]["invested_total"] == 0
+    assert all(e.get("amount", 0) != 40 for e in tracker.current_hand["action_log"])
