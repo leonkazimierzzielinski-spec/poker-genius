@@ -1,5 +1,24 @@
 # Poker Genius — Dziennik Postępu Prac (Progress Log)
 
+## V19.2 — Przebudowa Identyfikacji Stołów (Górny Awatar BGR + Nick), Ochrona Trackera przy Przeskoku i Fizyczny Slot UI (`feature/v19-strategy-gtopen`, 2026-11-28)
+
+### 1. Wdrożone zmiany
+1. **Hybrydowa identyfikacja stołu (Górny Awatar BGR + Nick tie-breaker) (`vision/pipeline.py`):**
+   - W `VisionPipeline.process_frame()` obecność graczy (`s1_present`, `s2_present`) jest wyznaczana przed wywołaniem `resolve_table_id()`, aby w Heads-Up nie dopasowywać pustych foteli.
+   - Dodano `_extract_seat_signature()`, `_avatar_similarity()` (3-kanałowy `TM_CCOEFF_NORMED` z marginesem `±2 px` na górnym awatarze `y=0.135..0.210`, odporny na przyciemnienie, `Fold` i fioletowy timer), `_nick_similarity()` (`64x18` + `GaussianBlur(3,3)` jako tie-breaker dla identycznych domyślnych awatarów) oraz `_seat_matches()`.
+   - W `resolve_table_id()` wdrożono **natychmiastowy przeskok (1 klatka)** dla znanych stołów oraz **3-klatkowy debounce** dla tworzenia nowego stołu z flagą `last_table_transition_pending = True` na klatkach `1–2`.
+2. **Fizyczny slot UI (`ui_slot_id`) vs logiczny stół (`resolved_tid`) i ochrona trackera (`main.py`):**
+   - Oddzielono `ui_slot_id` (fizyczne okno, np. `"table_1"`) od `resolved_tid` (logiczna gra `"table_1".."table_6"`).
+   - `action_bar_payload` zawsze używa `"table_id": ui_slot_id`, a w trybie 1 okna `decision_updated` i `hand_summary_updated` emitują pod `ui_slot_id` (z etykietą `[table_N]` w `reason`), eliminując nakładanie się wielu wskaźników i kart w HUD.
+   - Gdy `last_table_transition_pending is True`, `processing_loop` pomija `trackers[resolved_tid].update(state)` i emituje czysty `WAIT`, chroniąc historię aktywnego stołu.
+   - Dodano natychmiastowe unieważnianie `last_valid_decisions`, `last_active_decisions` i `decision_locks` przy zmianie `hero_cards`.
+
+### 2. Testy i weryfikacja
+- Dodano 5 nowych testów jednostkowych w `tests/test_vision.py` i `tests/test_ui_and_main.py` (`test_avatar_hybrid_resolution_dimmed_and_shifted`, `test_same_avatar_different_nick_separates_tables`, `test_pending_new_table_does_not_poison_active_tracker`, `test_action_bar_single_slot_overwrites_stale_badge`, `test_decision_cache_invalidates_on_hero_cards_change`).
+- Pełny wynik `pytest -v tests/`: **182 passed in 6.47s (100% sukcesu)**.
+
+---
+
 ## V19.1 — Hotfixy z Gry na Żywo: OCR Fioletowego Paska Czasu, Usunięcie `$5`, Identyfikacja Stołów po Nickach Rywali i Czysty Reset `NEW_HAND` (`feature/v19-strategy-gtopen`, 2026-11-28)
 
 ### 1. Wdrożone poprawki

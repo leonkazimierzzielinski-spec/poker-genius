@@ -364,31 +364,39 @@ def test_resolve_table_id_two_games(tmp_path: Path) -> None:
     pipeline = VisionPipeline(config_path=cfg_file)
 
     table_rect = (0, 0, 1000, 600)
-    # Frame with Game 1 opponents (Seat 1 + Seat 2 nicks)
+    # Frame with Game 1 opponents (Seat 1 + Seat 2 upper avatars & nicks)
     frame_game_1 = np.full((600, 1000, 3), 25, dtype=np.uint8)
-    cv2.putText(frame_game_1, "ALICE_99", (270, 148), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2)
-    cv2.putText(frame_game_1, "BOB_77", (630, 148), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2)
+    cv2.circle(frame_game_1, (320, 105), 16, (220, 130, 50), -1)
+    cv2.rectangle(frame_game_1, (310, 96), (330, 114), (255, 255, 255), 2)
+    cv2.putText(frame_game_1, "ALICE_99", (275, 148), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2)
+    cv2.circle(frame_game_1, (680, 105), 16, (50, 200, 140), -1)
+    cv2.putText(frame_game_1, "BOB_77", (635, 148), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2)
 
     # Frame with Game 2 opponents
     frame_game_2 = np.full((600, 1000, 3), 25, dtype=np.uint8)
-    cv2.putText(frame_game_2, "CAROL_12", (270, 148), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2)
-    cv2.putText(frame_game_2, "DAVE_88", (630, 148), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2)
+    cv2.rectangle(frame_game_2, (300, 88), (340, 118), (40, 70, 230), -1)
+    cv2.circle(frame_game_2, (320, 103), 8, (255, 255, 255), -1)
+    cv2.putText(frame_game_2, "CAROL_12", (275, 148), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2)
+    cv2.rectangle(frame_game_2, (660, 88), (700, 118), (200, 60, 210), -1)
+    cv2.putText(frame_game_2, "DAVE_88", (635, 148), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2)
 
     t1_first = pipeline.resolve_table_id(frame_game_1, table_rect)
     assert t1_first == "table_1"
 
-    # 2-frame debounce for switching/creating table_2
+    # 3-frame debounce for creating new table_2
     assert pipeline.resolve_table_id(frame_game_2, table_rect) == "table_1"
+    assert pipeline.last_table_transition_pending is True
+    assert pipeline.resolve_table_id(frame_game_2, table_rect) == "table_1"
+    assert pipeline.last_table_transition_pending is True
     t2_first = pipeline.resolve_table_id(frame_game_2, table_rect)
     assert t2_first == "table_2"
+    assert pipeline.last_table_transition_pending is False
 
-    # Switching back to Game 1 (2-frame debounce)
-    assert pipeline.resolve_table_id(frame_game_1, table_rect) == "table_2"
+    # Switching back to known Game 1 is immediate (1 frame)
     t1_second = pipeline.resolve_table_id(frame_game_1, table_rect)
     assert t1_second == "table_1"
 
-    # Switching back to Game 2 (2-frame debounce)
-    assert pipeline.resolve_table_id(frame_game_2, table_rect) == "table_1"
+    # Switching back to known Game 2 is immediate (1 frame)
     t2_second = pipeline.resolve_table_id(frame_game_2, table_rect)
     assert t2_second == "table_2"
 
@@ -648,22 +656,30 @@ def test_resolve_table_id_more_than_two_tables(tmp_path: Path) -> None:
 
     # Frame 1: Tournament 1
     f1 = np.full((600, 1000, 3), 25, dtype=np.uint8)
-    cv2.putText(f1, "ALICE_1", (270, 148), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2)
-    cv2.putText(f1, "BOB_1", (630, 148), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2)
+    cv2.circle(f1, (320, 105), 16, (220, 130, 50), -1)
+    cv2.putText(f1, "ALICE_1", (275, 148), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2)
+    cv2.circle(f1, (680, 105), 16, (50, 200, 140), -1)
+    cv2.putText(f1, "BOB_1", (635, 148), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2)
 
     # Frame 2: Tournament 2
     f2 = np.full((600, 1000, 3), 25, dtype=np.uint8)
-    cv2.putText(f2, "CAROL_2", (270, 148), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2)
-    cv2.putText(f2, "DAVE_2", (630, 148), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2)
+    cv2.rectangle(f2, (300, 88), (340, 118), (40, 70, 230), -1)
+    cv2.putText(f2, "CAROL_2", (275, 148), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2)
+    cv2.rectangle(f2, (660, 88), (700, 118), (200, 60, 210), -1)
+    cv2.putText(f2, "DAVE_2", (635, 148), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2)
 
     # Frame 3: Tournament 3
     f3 = np.full((600, 1000, 3), 25, dtype=np.uint8)
-    cv2.putText(f3, "EVE_3", (270, 148), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2)
-    cv2.putText(f3, "FRANK_3", (630, 148), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2)
+    cv2.line(f3, (295, 86), (345, 120), (0, 255, 255), 4)
+    cv2.putText(f3, "EVE_3", (275, 148), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2)
+    cv2.line(f3, (655, 120), (705, 86), (255, 255, 0), 4)
+    cv2.putText(f3, "FRANK_3", (635, 148), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2)
 
     t1 = pipeline.resolve_table_id(f1, table_rect)
     pipeline.resolve_table_id(f2, table_rect)
+    pipeline.resolve_table_id(f2, table_rect)
     t2 = pipeline.resolve_table_id(f2, table_rect)
+    pipeline.resolve_table_id(f3, table_rect)
     pipeline.resolve_table_id(f3, table_rect)
     t3 = pipeline.resolve_table_id(f3, table_rect)
 
@@ -671,12 +687,9 @@ def test_resolve_table_id_more_than_two_tables(tmp_path: Path) -> None:
     assert t2 == "table_2"
     assert t3 == "table_3"
 
-    # Recurring frames keep their assigned IDs (after 2-frame debounce)
-    pipeline.resolve_table_id(f1, table_rect)
+    # Recurring frames keep their assigned IDs immediately (1 frame)
     assert pipeline.resolve_table_id(f1, table_rect) == "table_1"
-    pipeline.resolve_table_id(f2, table_rect)
     assert pipeline.resolve_table_id(f2, table_rect) == "table_2"
-    pipeline.resolve_table_id(f3, table_rect)
     assert pipeline.resolve_table_id(f3, table_rect) == "table_3"
 
 
@@ -1058,14 +1071,12 @@ def test_opponents_signature_same_vs_different(tmp_path: Path) -> None:
     pipeline = VisionPipeline()
     CW, CH = pipeline.canonical_table_size
 
-    # Create synthetic canonical table A
+    # Create synthetic canonical table A (upper avatar area: y in [0.135..0.210], x1 in [0.288..0.352], x2 in [0.648..0.712])
     table_a1 = np.full((CH, CW, 3), 40, dtype=np.uint8)
-    # Seat 1 avatar area: y in [0.20*CH..0.28*CH], x in [0.25*CW..0.38*CW]
-    cv2.rectangle(table_a1, (int(0.26 * CW), int(0.21 * CH)), (int(0.36 * CW), int(0.27 * CH)), (200, 150, 50), -1)
-    cv2.circle(table_a1, (int(0.31 * CW), int(0.24 * CH)), 15, (255, 255, 255), -1)
-    # Seat 2 avatar/nick area: x in [0.62*CW..0.75*CW]
-    cv2.rectangle(table_a1, (int(0.63 * CW), int(0.21 * CH)), (int(0.73 * CW), int(0.27 * CH)), (50, 200, 150), -1)
-    cv2.circle(table_a1, (int(0.68 * CW), int(0.24 * CH)), 12, (255, 255, 255), -1)
+    cv2.rectangle(table_a1, (int(0.29 * CW), int(0.14 * CH)), (int(0.35 * CW), int(0.20 * CH)), (200, 150, 50), -1)
+    cv2.circle(table_a1, (int(0.32 * CW), int(0.17 * CH)), 15, (255, 255, 255), -1)
+    cv2.rectangle(table_a1, (int(0.65 * CW), int(0.14 * CH)), (int(0.71 * CW), int(0.20 * CH)), (50, 200, 150), -1)
+    cv2.circle(table_a1, (int(0.68 * CW), int(0.17 * CH)), 12, (255, 255, 255), -1)
 
     sig_a1_s1, sig_a1_s2 = pipeline.compute_opponents_signature(table_a1)
     assert sig_a1_s1 is not None and sig_a1_s2 is not None
@@ -1077,18 +1088,18 @@ def test_opponents_signature_same_vs_different(tmp_path: Path) -> None:
     sig_a2_s1, sig_a2_s2 = pipeline.compute_opponents_signature(table_a2)
     assert sig_a2_s1 is not None and sig_a2_s2 is not None
 
-    match_same = cv2.matchTemplate(sig_a1_s1, sig_a2_s1, cv2.TM_CCOEFF_NORMED)[0][0]
+    match_same = pipeline._avatar_similarity(sig_a1_s1[0], sig_a2_s1[0])
     assert match_same >= 0.90, f"Expected high similarity for same opponents, got {match_same}"
 
     # Create synthetic canonical table B with different opponents
     table_b = np.full((CH, CW, 3), 40, dtype=np.uint8)
-    cv2.putText(table_b, "OPPONENT_X", (int(0.26 * CW), int(0.25 * CH)), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
-    cv2.circle(table_b, (int(0.68 * CW), int(0.24 * CH)), 20, (0, 0, 255), -1)
+    cv2.line(table_b, (int(0.29 * CW), int(0.14 * CH)), (int(0.35 * CW), int(0.20 * CH)), (255, 255, 255), 3)
+    cv2.circle(table_b, (int(0.68 * CW), int(0.17 * CH)), 20, (0, 0, 255), -1)
 
     sig_b_s1, _ = pipeline.compute_opponents_signature(table_b)
     assert sig_b_s1 is not None
 
-    match_diff = cv2.matchTemplate(sig_a1_s1, sig_b_s1, cv2.TM_CCOEFF_NORMED)[0][0]
+    match_diff = pipeline._avatar_similarity(sig_a1_s1[0], sig_b_s1[0])
     assert match_diff < 0.65, f"Expected low similarity for different opponents, got {match_diff}"
 
 
@@ -1489,7 +1500,7 @@ def test_infer_buy_in_no_5_dollar_stake() -> None:
 
 
 def test_resolve_table_id_by_opponents_and_heads_up(tmp_path: Path) -> None:
-    """Verify V19.1: table_id resolution uses opponent nicks with 2-frame debounce and preserves ID in Heads-Up."""
+    """Verify V19.2: table_id resolution uses upper avatars + nick tie-breaker, 3-frame new table, 1-frame known switch, HU continuity."""
     cfg_file = tmp_path / "cfg.json"
     with cfg_file.open("w", encoding="utf-8") as f:
         json.dump({"rois": {}}, f)
@@ -1497,28 +1508,131 @@ def test_resolve_table_id_by_opponents_and_heads_up(tmp_path: Path) -> None:
     pipeline = VisionPipeline(config_path=cfg_file)
     rect = (0, 0, 1000, 600)
 
-    # Table 1: ALICE + BOB (even with different hand IDs, same opponents -> table_1)
+    # Table 1: ALICE + BOB
     f_t1 = np.full((600, 1000, 3), 25, dtype=np.uint8)
-    cv2.putText(f_t1, "ALICE_PRO", (270, 148), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2)
-    cv2.putText(f_t1, "BOB_NIT", (630, 148), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2)
-    cv2.putText(f_t1, "#107000111", (55, 45), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
+    cv2.circle(f_t1, (320, 105), 16, (220, 130, 50), -1)
+    cv2.putText(f_t1, "ALICE_PRO", (275, 148), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2)
+    cv2.circle(f_t1, (680, 105), 16, (50, 200, 140), -1)
+    cv2.putText(f_t1, "BOB_NIT", (635, 148), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2)
 
     assert pipeline.resolve_table_id(f_t1, rect) == "table_1"
 
-    # Table 2: CAROL + DAVE -> 1st frame stays table_1 (debounce), 2nd frame switches to table_2
+    # Table 2: CAROL + DAVE -> 3-frame debounce before creating table_2
     f_t2 = np.full((600, 1000, 3), 25, dtype=np.uint8)
-    cv2.putText(f_t2, "CAROL_AGG", (270, 148), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2)
-    cv2.putText(f_t2, "DAVE_FISH", (630, 148), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2)
+    cv2.rectangle(f_t2, (300, 88), (340, 118), (40, 70, 230), -1)
+    cv2.putText(f_t2, "CAROL_AGG", (275, 148), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2)
+    cv2.rectangle(f_t2, (660, 88), (700, 118), (200, 60, 210), -1)
+    cv2.putText(f_t2, "DAVE_FISH", (635, 148), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2)
 
+    assert pipeline.resolve_table_id(f_t2, rect) == "table_1"
     assert pipeline.resolve_table_id(f_t2, rect) == "table_1"
     assert pipeline.resolve_table_id(f_t2, rect) == "table_2"
 
-    # Switch back to Table 1 with 2-frame debounce
-    assert pipeline.resolve_table_id(f_t1, rect) == "table_2"
+    # Switch back to known Table 1 -> immediate 1-frame jump
     assert pipeline.resolve_table_id(f_t1, rect) == "table_1"
 
-    # Heads-Up on Table 1: Seat 1 disappears (empty dark), only BOB_NIT on Seat 2 remains -> stays table_1!
+    # Heads-Up on Table 1: Seat 1 disappears (s1_present=False), only BOB_NIT on Seat 2 remains -> stays table_1!
     f_t1_hu = np.full((600, 1000, 3), 25, dtype=np.uint8)
-    cv2.putText(f_t1_hu, "BOB_NIT", (630, 148), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2)
-    assert pipeline.resolve_table_id(f_t1_hu, rect) == "table_1"
-    assert pipeline.resolve_table_id(f_t1_hu, rect) == "table_1"
+    cv2.circle(f_t1_hu, (680, 105), 16, (50, 200, 140), -1)
+    cv2.putText(f_t1_hu, "BOB_NIT", (635, 148), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2)
+    assert pipeline.resolve_table_id(f_t1_hu, rect, s1_present=False, s2_present=True) == "table_1"
+
+
+def test_avatar_hybrid_resolution_dimmed_and_shifted(tmp_path: Path) -> None:
+    """Verify V19.2: 45% dimmed + (2px, 2px) shifted avatar still matches table_1, 3-frame new table, 1-frame return, HU."""
+    cfg_file = tmp_path / "cfg.json"
+    with cfg_file.open("w", encoding="utf-8") as f:
+        json.dump({"rois": {}}, f)
+
+    pipeline = VisionPipeline(config_path=cfg_file)
+    rect = (0, 0, 1000, 600)
+
+    f1 = np.full((600, 1000, 3), 25, dtype=np.uint8)
+    cv2.circle(f1, (320, 105), 16, (220, 140, 40), -1)
+    cv2.rectangle(f1, (312, 97), (328, 113), (255, 255, 255), 2)
+    cv2.circle(f1, (680, 105), 16, (40, 210, 160), -1)
+    cv2.rectangle(f1, (672, 97), (688, 113), (255, 255, 255), 2)
+
+    assert pipeline.resolve_table_id(f1, rect) == "table_1"
+
+    # Dim by 45% and shift by (2, 2) px
+    f1_dim_shift = np.zeros_like(f1)
+    f1_dim_shift[2:, 2:] = (f1[:-2, :-2].astype(np.float32) * 0.55).astype(np.uint8)
+    s1_orig, _ = pipeline.compute_opponents_signature(f1, effective_rect=rect)
+    s1_dim, _ = pipeline.compute_opponents_signature(f1_dim_shift, effective_rect=rect)
+    assert s1_orig is not None and s1_dim is not None
+    assert pipeline._avatar_similarity(s1_dim[0], s1_orig[0]) >= 0.85
+    assert pipeline.resolve_table_id(f1_dim_shift, rect) == "table_1"
+
+    # Different table -> 3 frames to create table_2
+    f2 = np.full((600, 1000, 3), 25, dtype=np.uint8)
+    cv2.rectangle(f2, (300, 88), (340, 118), (30, 50, 240), -1)
+    cv2.rectangle(f2, (660, 88), (700, 118), (240, 50, 200), -1)
+    assert pipeline.resolve_table_id(f2, rect) == "table_1"
+    assert pipeline.resolve_table_id(f2, rect) == "table_1"
+    assert pipeline.resolve_table_id(f2, rect) == "table_2"
+
+    # Immediate 1-frame switch back to table_1
+    assert pipeline.resolve_table_id(f1, rect) == "table_1"
+
+    # Heads-Up (Seat 1 empty) stays table_1
+    assert pipeline.resolve_table_id(f1, rect, s1_present=False, s2_present=True) == "table_1"
+
+
+def test_same_avatar_different_nick_separates_tables(tmp_path: Path) -> None:
+    """Verify V19.2: identical default avatars are separated when high-contrast nicknames differ."""
+    cfg_file = tmp_path / "cfg.json"
+    with cfg_file.open("w", encoding="utf-8") as f:
+        json.dump({"rois": {}}, f)
+
+    pipeline = VisionPipeline(config_path=cfg_file)
+    rect = (0, 0, 1000, 600)
+
+    def _make_frame(nick1: str, nick2: str) -> np.ndarray:
+        fr = np.full((600, 1000, 3), 25, dtype=np.uint8)
+        # Same default avatar for both tables
+        cv2.circle(fr, (320, 105), 16, (180, 180, 180), -1)
+        cv2.circle(fr, (680, 105), 16, (180, 180, 180), -1)
+        cv2.putText(fr, nick1, (275, 148), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2)
+        cv2.putText(fr, nick2, (635, 148), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2)
+        return fr
+
+    fa = _make_frame("PLAYER_ONE", "SHARK_99")
+    fb = _make_frame("FISH_XYZ", "NIT_777")
+
+    assert pipeline.resolve_table_id(fa, rect) == "table_1"
+    assert pipeline.resolve_table_id(fb, rect) == "table_1"
+    assert pipeline.resolve_table_id(fb, rect) == "table_1"
+    assert pipeline.resolve_table_id(fb, rect) == "table_2"
+
+
+def test_pending_new_table_does_not_poison_active_tracker(tmp_path: Path) -> None:
+    """Verify V19.2: frames 1-2 of a new table set last_table_transition_pending=True so main.py skips tracker.update."""
+    cfg_file = tmp_path / "cfg.json"
+    with cfg_file.open("w", encoding="utf-8") as f:
+        json.dump({"rois": {}}, f)
+
+    pipeline = VisionPipeline(config_path=cfg_file)
+    rect = (0, 0, 1000, 600)
+
+    f1 = np.full((600, 1000, 3), 25, dtype=np.uint8)
+    cv2.circle(f1, (320, 105), 16, (220, 140, 40), -1)
+    cv2.circle(f1, (680, 105), 16, (40, 210, 160), -1)
+
+    f2 = np.full((600, 1000, 3), 25, dtype=np.uint8)
+    cv2.rectangle(f2, (300, 88), (340, 118), (30, 50, 240), -1)
+    cv2.rectangle(f2, (660, 88), (700, 118), (240, 50, 200), -1)
+
+    assert pipeline.resolve_table_id(f1, rect) == "table_1"
+    assert pipeline.last_table_transition_pending is False
+
+    # Frame 1 & 2 of new table -> transition pending True
+    assert pipeline.resolve_table_id(f2, rect) == "table_1"
+    assert pipeline.last_table_transition_pending is True
+    assert pipeline.resolve_table_id(f2, rect) == "table_1"
+    assert pipeline.last_table_transition_pending is True
+
+    # Frame 3 -> confirmed table_2, transition pending False
+    assert pipeline.resolve_table_id(f2, rect) == "table_2"
+    assert pipeline.last_table_transition_pending is False
+

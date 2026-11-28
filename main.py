@@ -1213,6 +1213,7 @@ def processing_loop(
 
     last_scaled_disp: Any = None
     last_valid_decisions: dict[str, tuple[float, Decision, str]] = {}
+    last_decision_hero_cards: dict[str, list[str]] = {}
     table_last_seen: dict[str, float] = {}
 
     try:
@@ -1409,6 +1410,8 @@ def processing_loop(
                 continue
 
             for table_id, orig_table_rect, has_anchor, adj, anchor_source in table_jobs:
+                ui_slot_id = table_id
+                is_single_window_mode = (len(table_jobs) == 1 and table_id == "table_1")
                 table_rect = orig_table_rect
                 if table_rect is not None:
                     if len(adj) == 4:
@@ -1431,13 +1434,44 @@ def processing_loop(
                         table_id=table_id,
                         timestamp_ms=now_ms,
                         table_rect=table_rect,
-                        allow_table_resolution=(len(table_jobs) == 1 and table_id == "table_1"),
+                        allow_table_resolution=is_single_window_mode,
                         has_anchor=has_anchor,
                     )
                 except Exception:
                     continue
 
                 resolved_tid = getattr(state, "table_id", table_id)
+
+                if getattr(pipeline, "last_table_transition_pending", False) is True:
+                    trans_dec = Decision(
+                        table_id=ui_slot_id if is_single_window_mode else resolved_tid,
+                        action="WAIT",
+                        ev_bb=None,
+                        confidence=1.0,
+                        profile_used="STANDARD_EXPLOIT",
+                        reason="Przełączanie stołu...",
+                    )
+                    if hud_bridge is not None and hasattr(hud_bridge, "decision_updated"):
+                        try:
+                            hud_bridge.decision_updated.emit(trans_dec, 0.0, "Przełączanie stołu...")
+                        except Exception:
+                            pass
+                    if hud_bridge is not None and hasattr(hud_bridge, "action_bar_updated"):
+                        try:
+                            hud_bridge.action_bar_updated.emit(
+                                {
+                                    "table_id": ui_slot_id,
+                                    "actions_rect": (0, 0, 0, 0),
+                                    "action": "WAIT",
+                                    "amount_chips": None,
+                                    "sizing_bb": None,
+                                    "ev_bb": None,
+                                    "is_plan": False,
+                                }
+                            )
+                        except Exception:
+                            pass
+                    continue
 
                 # Track opponent signature to monitor visual changes (non-destructive)
                 canonical_img = getattr(pipeline, "_last_canonical_table", None)
@@ -1700,6 +1734,16 @@ def processing_loop(
 
                 is_hero_turn = getattr(state, "is_hero_turn", False)
                 hero_cards = getattr(state, "hero_cards", [])
+                if len(hero_cards) == 2:
+                    if (
+                        resolved_tid in last_decision_hero_cards
+                        and last_decision_hero_cards[resolved_tid] != list(hero_cards)
+                    ):
+                        last_valid_decisions.pop(resolved_tid, None)
+                        last_active_decisions.pop(resolved_tid, None)
+                        if resolved_tid in decision_locks:
+                            decision_locks[resolved_tid].reset()
+                    last_decision_hero_cards[resolved_tid] = list(hero_cards)
                 is_preview_candidate = is_valid and len(hero_cards) == 2 and not is_hero_turn
                 just_locked_decision = False
                 spot: str = last_spots.get(resolved_tid, "--")
@@ -2038,12 +2082,21 @@ def processing_loop(
                             decision, getattr(state, "street", "PREFLOP"), getattr(state, "timestamp_ms", 0)
                         )
                         if hud_bridge is not None and hasattr(hud_bridge, "hand_summary_updated"):
-                            hud_bridge.hand_summary_updated.emit(resolved_tid, trackers[resolved_tid].get_hand_summary())
+                            hud_summary_tid = ui_slot_id if is_single_window_mode else resolved_tid
+                            hud_bridge.hand_summary_updated.emit(hud_summary_tid, trackers[resolved_tid].get_hand_summary())
                     except Exception:
                         pass
 
                 if hud_bridge is not None and hasattr(hud_bridge, "decision_updated"):
-                    hud_bridge.decision_updated.emit(decision, latency_ms, scan_summary)
+                    ui_decision = decision
+                    if is_single_window_mode and resolved_tid != ui_slot_id:
+                        ui_decision = copy(decision)
+                        ui_decision.table_id = ui_slot_id
+                        ui_decision.reason = f"[{resolved_tid}] {getattr(decision, 'reason', '')}"
+                    elif is_single_window_mode and getattr(decision, "table_id", ui_slot_id) != ui_slot_id:
+                        ui_decision = copy(decision)
+                        ui_decision.table_id = ui_slot_id
+                    hud_bridge.decision_updated.emit(ui_decision, latency_ms, scan_summary)
 
                 if hud_bridge is not None and hasattr(hud_bridge, "action_bar_updated"):
                     amount_chips = getattr(decision, "sizing_chips", None)
@@ -2066,7 +2119,7 @@ def processing_loop(
                     ah = int(round(acts_rel[3] * eff_table_rect[3]))
 
                     action_bar_payload = {
-                        "table_id": resolved_tid,
+                        "table_id": ui_slot_id,
                         "actions_rect": (ax, ay, aw, ah),
                         "action": act_str_chips,
                         "amount_chips": amount_chips,

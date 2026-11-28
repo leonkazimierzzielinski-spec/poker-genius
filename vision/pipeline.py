@@ -104,12 +104,13 @@ class VisionPipeline:
 
         self.card_recognizer = CardRecognizer(threshold=card_threshold)
         self.digit_ocr = DigitOCR(threshold=ocr_threshold)
-        self._table_signatures: dict[str, tuple[np.ndarray | None, np.ndarray | None]] = {}
+        self._table_signatures: dict[str, tuple[tuple[np.ndarray, np.ndarray | None] | None, tuple[np.ndarray, np.ndarray | None] | None]] = {}
         self._table_last_seen: dict[str, int] = {}
         self._table_counter: int = 0
         self._active_resolved_table_id: str | None = None
         self._pending_table_switch: tuple[str, int] | None = None
-        self._pending_new_sig: tuple[np.ndarray | None, np.ndarray | None] | None = None
+        self._pending_new_sig: tuple[tuple[np.ndarray, np.ndarray | None] | None, tuple[np.ndarray, np.ndarray | None] | None] | None = None
+        self.last_table_transition_pending: bool = False
         self._last_anchor_scale: float | None = None
         self.last_evicted_table_id: str | None = None
         self._last_canonical_table: np.ndarray | None = None
@@ -271,7 +272,7 @@ class VisionPipeline:
 
     @staticmethod
     def _extract_nick_signature(crop: np.ndarray) -> np.ndarray | None:
-        """Extract normalized binary signature for an opponent nickname ROI, immune to colored timer bars."""
+        """Extract normalized blurred signature for high-contrast opponent nickname ROI."""
         if crop is None or crop.size == 0:
             return None
         gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY) if crop.ndim == 3 else crop
@@ -279,40 +280,61 @@ class VisionPipeline:
             return None
         p50 = float(np.percentile(gray, 50))
         p98 = float(np.percentile(gray, 98))
-        if (p98 - p50) < 20.0:
+        if p98 < 150.0 or (p98 - p50) < 25.0:
             return None
 
         if crop.ndim == 3:
             cleaned = _mask_white_stack_text(crop)
             gray_c = cv2.cvtColor(cleaned, cv2.COLOR_BGR2GRAY)
-            if float(np.percentile(gray_c, 98)) < 110.0 or float(np.std(gray_c)) < 6.0:
+            if float(np.percentile(gray_c, 98)) < 150.0 or float(np.std(gray_c)) < 6.0:
                 return None
         else:
             gray_c = gray
 
-        _otsu, bin_nick = cv2.threshold(gray_c, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-        white_ratio = float(np.mean(bin_nick > 127))
+        white_ratio = float(np.mean(gray_c > 130))
         if white_ratio < 0.01 or white_ratio > 0.85:
             return None
-        return cv2.resize(bin_nick, (48, 16), interpolation=cv2.INTER_AREA).astype(np.float32)
+        resized = cv2.resize(gray_c, (64, 18), interpolation=cv2.INTER_AREA)
+        blurred = cv2.GaussianBlur(resized, (3, 3), 0)
+        return blurred.astype(np.float32)
+
+    @staticmethod
+    def _avatar_similarity(a: np.ndarray, b: np.ndarray) -> float:
+        """Compute shift-tolerant (±2px) 3-channel BGR normalized cross-correlation for upper avatars."""
+        if a is None or b is None or a.size == 0 or b.size == 0:
+            return 0.0
+        if a.shape != b.shape:
+            a = cv2.resize(a, (b.shape[1], b.shape[0]), interpolation=cv2.INTER_AREA)
+        tpl = b[2:-2, 2:-2]
+        if tpl.size == 0 or float(np.std(tpl)) < 1e-4 or float(np.std(a)) < 1e-4:
+            return 0.0
+        res = cv2.matchTemplate(a.astype(np.float32), tpl.astype(np.float32), cv2.TM_CCOEFF_NORMED)
+        val = float(np.nanmax(res))
+        return val if np.isfinite(val) else 0.0
 
     @staticmethod
     def _nick_similarity(sig_a: np.ndarray, sig_b: np.ndarray) -> float:
-        """Compute normalized cross-correlation between two nickname signatures."""
+        """Compute shift-tolerant normalized cross-correlation between two nickname signatures."""
+        if sig_a is None or sig_b is None or sig_a.size == 0 or sig_b.size == 0:
+            return 0.0
         if sig_a.shape != sig_b.shape:
-            sig_a = cv2.resize(sig_a, (sig_b.shape[1], sig_b.shape[0]))
-        res = cv2.matchTemplate(sig_a, sig_b, cv2.TM_CCOEFF_NORMED)
-        return float(res[0][0])
+            sig_a = cv2.resize(sig_a, (sig_b.shape[1], sig_b.shape[0]), interpolation=cv2.INTER_AREA)
+        tpl = sig_b[2:-2, 4:-4] if sig_b.shape[0] > 4 and sig_b.shape[1] > 8 else sig_b
+        if tpl.size == 0 or float(np.std(tpl)) < 1e-4 or float(np.std(sig_a)) < 1e-4:
+            return 0.0
+        res = cv2.matchTemplate(sig_a.astype(np.float32), tpl.astype(np.float32), cv2.TM_CCOEFF_NORMED)
+        val = float(np.nanmax(res))
+        return val if np.isfinite(val) else 0.0
 
-    def compute_opponents_signature(
-        self, table_image: np.ndarray, effective_rect: tuple[int, int, int, int] | None = None
-    ) -> tuple[np.ndarray | None, np.ndarray | None]:
-        """Compute normalized (sig_s1, sig_s2) signatures of Seat 1 and Seat 2 opponent nicknames.
-
-        Returns (None, None) or partial (sig, None)/(None, sig) when seats are empty/occluded.
-        """
-        if table_image is None or table_image.size == 0:
-            return (None, None)
+    def _extract_seat_signature(
+        self,
+        table_image: np.ndarray,
+        seat_idx: int,
+        effective_rect: tuple[int, int, int, int] | None = None,
+    ) -> tuple[np.ndarray, np.ndarray | None] | None:
+        """Extract (avatar_sig, nick_sig) for Seat 1 or Seat 2 from upper avatar + optional nick."""
+        if table_image is None or table_image.size == 0 or seat_idx not in (1, 2):
+            return None
         if effective_rect is not None:
             tx, ty, tw, th = effective_rect
         else:
@@ -320,18 +342,67 @@ class VisionPipeline:
             tx, ty = 0, 0
 
         fh, fw = table_image.shape[:2]
-        y1 = max(0, ty + int(0.220 * th))
-        y2 = min(fh, ty + int(0.265 * th))
-        x1_l = max(0, tx + int(0.260 * tw))
-        x1_r = min(fw, tx + int(0.380 * tw))
-        x2_l = max(0, tx + int(0.620 * tw))
-        x2_r = min(fw, tx + int(0.740 * tw))
+        ay1 = max(0, ty + int(0.135 * th))
+        ay2 = min(fh, ty + int(0.210 * th))
+        if seat_idx == 1:
+            ax1 = max(0, tx + int(0.288 * tw))
+            ax2 = min(fw, tx + int(0.352 * tw))
+            nx1 = max(0, tx + int(0.272 * tw))
+            nx2 = min(fw, tx + int(0.370 * tw))
+        else:
+            ax1 = max(0, tx + int(0.648 * tw))
+            ax2 = min(fw, tx + int(0.712 * tw))
+            nx1 = max(0, tx + int(0.630 * tw))
+            nx2 = min(fw, tx + int(0.728 * tw))
 
-        s1 = table_image[y1:y2, x1_l:x1_r] if (y2 > y1 and x1_r > x1_l) else None
-        s2 = table_image[y1:y2, x2_l:x2_r] if (y2 > y1 and x2_r > x2_l) else None
+        if ay2 <= ay1 or ax2 <= ax1:
+            return None
+        av_crop = table_image[ay1:ay2, ax1:ax2]
+        if av_crop.size == 0 or float(np.std(av_crop)) < 4.0:
+            return None
+        if av_crop.ndim == 2:
+            av_crop = cv2.cvtColor(av_crop, cv2.COLOR_GRAY2BGR)
+        avatar_sig = cv2.resize(av_crop, (32, 24), interpolation=cv2.INTER_AREA).astype(np.float32)
 
-        sig_s1 = self._extract_nick_signature(s1) if s1 is not None else None
-        sig_s2 = self._extract_nick_signature(s2) if s2 is not None else None
+        ny1 = max(0, ty + int(0.228 * th))
+        ny2 = min(fh, ty + int(0.262 * th))
+        nick_sig = None
+        if ny2 > ny1 and nx2 > nx1:
+            nick_crop = table_image[ny1:ny2, nx1:nx2]
+            nick_sig = self._extract_nick_signature(nick_crop)
+
+        return (avatar_sig, nick_sig)
+
+    def _seat_matches(
+        self,
+        cur_seat: tuple[np.ndarray, np.ndarray | None],
+        saved_seat: tuple[np.ndarray, np.ndarray | None],
+        min_avatar: float = 0.80,
+    ) -> tuple[bool, float]:
+        """Match a seat by upper avatar BGR similarity, with nick tie-breaker for identical default avatars."""
+        cur_av, cur_nick = cur_seat
+        sav_av, sav_nick = saved_seat
+        av_sc = self._avatar_similarity(cur_av, sav_av)
+        if av_sc < min_avatar:
+            return (False, av_sc)
+        if av_sc >= 0.90 and cur_nick is not None and sav_nick is not None:
+            nk_sc = self._nick_similarity(cur_nick, sav_nick)
+            if nk_sc < 0.45:
+                return (False, 0.0)
+        return (True, av_sc)
+
+    def compute_opponents_signature(
+        self,
+        table_image: np.ndarray,
+        effective_rect: tuple[int, int, int, int] | None = None,
+        s1_present: bool = True,
+        s2_present: bool = True,
+    ) -> tuple[tuple[np.ndarray, np.ndarray | None] | None, tuple[np.ndarray, np.ndarray | None] | None]:
+        """Compute hybrid (avatar_sig, nick_sig) pairs for present Seat 1 and Seat 2 opponents."""
+        if table_image is None or table_image.size == 0:
+            return (None, None)
+        sig_s1 = self._extract_seat_signature(table_image, 1, effective_rect) if s1_present else None
+        sig_s2 = self._extract_seat_signature(table_image, 2, effective_rect) if s2_present else None
         return (sig_s1, sig_s2)
 
     def resolve_table_id(
@@ -340,23 +411,28 @@ class VisionPipeline:
         table_rect: tuple[int, int, int, int] | None,
         default_table_id: str = "table_1",
         has_anchor: bool = True,
+        s1_present: bool = True,
+        s2_present: bool = True,
     ) -> str:
-        """Resolve table_id based on Seat 1 and Seat 2 opponent nicknames with 2-frame debounce.
+        """Resolve table_id via hybrid upper-avatar BGR + nick tie-breaker.
 
-        Supports dynamic allocation of up to 6 tables (table_1, table_2, ... table_6)
-        with LRU eviction and seamless 3-max -> Heads-Up continuity.
+        - Known table switch: immediate 1-frame jump.
+        - New table creation: 3-frame debounce with last_table_transition_pending=True on frames 1-2.
+        - Heads-Up continuity: matches single remaining seat when other seat is empty/OUT.
         """
+        self.last_table_transition_pending = False
         fallback_tid = self._active_resolved_table_id or default_table_id
         if not has_anchor or table_rect is None or frame is None or frame.size == 0:
             return fallback_tid
 
-        sig_s1, sig_s2 = self.compute_opponents_signature(frame, effective_rect=table_rect)
+        sig_s1, sig_s2 = self.compute_opponents_signature(
+            frame, effective_rect=table_rect, s1_present=s1_present, s2_present=s2_present
+        )
         if sig_s1 is None and sig_s2 is None:
             return fallback_tid
 
         self._table_counter += 1
 
-        # First table seen: register immediately as table_1
         if not self._table_signatures:
             self._table_signatures["table_1"] = (sig_s1, sig_s2)
             self._table_last_seen["table_1"] = self._table_counter
@@ -370,83 +446,79 @@ class VisionPipeline:
         for tid, (saved_s1, saved_s2) in self._table_signatures.items():
             if sig_s1 is not None and sig_s2 is not None:
                 if saved_s1 is not None and saved_s2 is not None:
-                    sc1 = self._nick_similarity(sig_s1, saved_s1)
-                    sc2 = self._nick_similarity(sig_s2, saved_s2)
-                    avg_sc = (sc1 + sc2) / 2.0
-                    if (sc1 >= 0.78 and sc2 >= 0.78) or (avg_sc >= 0.82 and sc1 >= 0.70 and sc2 >= 0.70):
+                    ok1, sc1 = self._seat_matches(sig_s1, saved_s1, min_avatar=0.80)
+                    ok2, sc2 = self._seat_matches(sig_s2, saved_s2, min_avatar=0.80)
+                    if ok1 and ok2:
+                        avg_sc = (sc1 + sc2) / 2.0
                         if avg_sc > best_score:
                             best_score = avg_sc
                             best_id = tid
                 elif saved_s1 is not None:
-                    sc1 = self._nick_similarity(sig_s1, saved_s1)
-                    if sc1 >= 0.82 and sc1 > best_score:
+                    ok1, sc1 = self._seat_matches(sig_s1, saved_s1, min_avatar=0.84)
+                    if ok1 and sc1 > best_score:
                         best_score = sc1
                         best_id = tid
                 elif saved_s2 is not None:
-                    sc2 = self._nick_similarity(sig_s2, saved_s2)
-                    if sc2 >= 0.82 and sc2 > best_score:
+                    ok2, sc2 = self._seat_matches(sig_s2, saved_s2, min_avatar=0.84)
+                    if ok2 and sc2 > best_score:
                         best_score = sc2
                         best_id = tid
             else:
-                # Only 1 opponent nickname visible (e.g. Heads-Up or Fold badge on other seat)
                 vis_sig = sig_s1 if sig_s1 is not None else sig_s2
                 saved_slot = saved_s1 if sig_s1 is not None else saved_s2
                 if vis_sig is not None and saved_slot is not None:
-                    sc = self._nick_similarity(vis_sig, saved_slot)
-                    if sc >= 0.82 and sc > best_score:
+                    ok, sc = self._seat_matches(vis_sig, saved_slot, min_avatar=0.84)
+                    if ok and sc > best_score:
                         best_score = sc
                         best_id = tid
 
         if best_id is not None:
-            if best_id == self._active_resolved_table_id:
-                self._pending_table_switch = None
-                self._pending_new_sig = None
-                self._table_last_seen[best_id] = self._table_counter
-                # Fill in any missing slot if previously partial
-                old_s1, old_s2 = self._table_signatures[best_id]
-                self._table_signatures[best_id] = (
-                    old_s1 if old_s1 is not None else sig_s1,
-                    old_s2 if old_s2 is not None else sig_s2,
-                )
-                return best_id
-
-            if self._pending_table_switch is not None and self._pending_table_switch[0] == best_id:
-                cnt = self._pending_table_switch[1] + 1
-            else:
-                cnt = 1
-            self._pending_table_switch = (best_id, cnt)
+            # Immediate 1-frame jump to known table
+            self._active_resolved_table_id = best_id
+            self._pending_table_switch = None
             self._pending_new_sig = None
-            if cnt >= 2:
-                self._active_resolved_table_id = best_id
-                self._pending_table_switch = None
-                self._table_last_seen[best_id] = self._table_counter
-                old_s1, old_s2 = self._table_signatures[best_id]
-                self._table_signatures[best_id] = (
-                    old_s1 if old_s1 is not None else sig_s1,
-                    old_s2 if old_s2 is not None else sig_s2,
-                )
-                return best_id
-            return fallback_tid
+            self._table_last_seen[best_id] = self._table_counter
+            old_s1, old_s2 = self._table_signatures[best_id]
+            new_s1 = old_s1
+            if old_s1 is None and sig_s1 is not None:
+                new_s1 = sig_s1
+            elif old_s1 is not None and old_s1[1] is None and sig_s1 is not None and sig_s1[1] is not None:
+                new_s1 = (old_s1[0], sig_s1[1])
+            new_s2 = old_s2
+            if old_s2 is None and sig_s2 is not None:
+                new_s2 = sig_s2
+            elif old_s2 is not None and old_s2[1] is None and sig_s2 is not None and sig_s2[1] is not None:
+                new_s2 = (old_s2[0], sig_s2[1])
+            self._table_signatures[best_id] = (new_s1, new_s2)
+            return best_id
 
-        # Unmatched signature -> 2-frame debounce before allocating/evicting table
+        # Unmatched signature -> 3-frame debounce before allocating/evicting new table
         same_pending_new = False
-        if self._pending_table_switch is not None and self._pending_table_switch[0] == "__NEW__" and self._pending_new_sig is not None:
+        if (
+            self._pending_table_switch is not None
+            and self._pending_table_switch[0] == "__NEW__"
+            and self._pending_new_sig is not None
+        ):
             ps1, ps2 = self._pending_new_sig
-            checks = []
+            checks: list[bool] = []
             if sig_s1 is not None and ps1 is not None:
-                checks.append(self._nick_similarity(sig_s1, ps1) >= 0.75)
+                ok1, _ = self._seat_matches(sig_s1, ps1, min_avatar=0.78)
+                checks.append(ok1)
             if sig_s2 is not None and ps2 is not None:
-                checks.append(self._nick_similarity(sig_s2, ps2) >= 0.75)
+                ok2, _ = self._seat_matches(sig_s2, ps2, min_avatar=0.78)
+                checks.append(ok2)
             same_pending_new = bool(checks) and all(checks)
 
         cnt = (self._pending_table_switch[1] + 1) if same_pending_new else 1
         self._pending_table_switch = ("__NEW__", cnt)
         self._pending_new_sig = (sig_s1, sig_s2)
-        if cnt < 2:
+        if cnt < 3:
+            self.last_table_transition_pending = True
             return fallback_tid
 
         self._pending_table_switch = None
         self._pending_new_sig = None
+        self.last_table_transition_pending = False
 
         max_tables = 6
         if len(self._table_signatures) < max_tables:
@@ -545,14 +617,41 @@ class VisionPipeline:
 
         self._last_canonical_table = table_image
 
-        # Resolve table_id based on game ID header if default table_1 and allowed
-        if allow_table_resolution and table_id == "table_1":
-            table_id = self.resolve_table_id(
-                table_image, effective_rect, default_table_id=table_id, has_anchor=anchor_found
-            )
-
-        # Crop configured ROIs from normalized table image
+        # Crop configured ROIs from normalized table image BEFORE table resolution so we know seat presence
         rois = crop_rois(table_image, effective_rect, self.rois_rel)
+
+        def _seat_present(sid: int) -> bool:
+            s_key = f"seat_{sid}_stack"
+            b_key = f"seat_{sid}_bet"
+            if s_key not in rois:
+                return True
+            if self.digit_ocr.is_all_in_label(rois[s_key]):
+                return True
+            try:
+                if self.digit_ocr.read_int(rois[s_key], strip_colored_bg=True) is not None:
+                    return True
+            except TypeError:
+                if self.digit_ocr.read_int(rois[s_key]) is not None:
+                    return True
+            if b_key in rois:
+                masked_b = self._mask_white_bet_text(rois[b_key])
+                if self.digit_ocr.read_int(masked_b) is not None:
+                    return True
+            return False
+
+        # Resolve table_id based on hybrid upper-avatar + nick signature if allowed
+        self.last_table_transition_pending = False
+        if allow_table_resolution and table_id == "table_1":
+            s1_pres = _seat_present(1)
+            s2_pres = _seat_present(2)
+            table_id = self.resolve_table_id(
+                table_image,
+                effective_rect,
+                default_table_id=table_id,
+                has_anchor=anchor_found,
+                s1_present=s1_pres,
+                s2_present=s2_pres,
+            )
 
         # 1. Hero actions & active timer bar (evaluated early to gate board cards recognition)
         is_hero_turn = False

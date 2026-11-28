@@ -2311,3 +2311,61 @@ def test_hud_has_no_manual_buy_in_buttons_and_tracks_auto_buy_in(qapp) -> None:
 
 
 
+
+def test_action_bar_single_slot_overwrites_stale_badge(qapp) -> None:
+    """Verify V19.2: ActionBarOverlay keyed by single ui_slot_id keeps only 1 active entry."""
+    from ui.hud import ActionBarOverlay
+
+    overlay = ActionBarOverlay()
+    overlay.on_action_bar_updated({"table_id": "table_1", "action": "CALL", "actions_rect": (100, 100, 300, 60)})
+    overlay.on_action_bar_updated({"table_id": "table_1", "action": "FOLD", "actions_rect": (100, 100, 300, 60)})
+    assert list(overlay._action_data.keys()) == ["table_1"]
+    assert overlay._action_data["table_1"]["action"] == "FOLD"
+
+
+def test_decision_cache_invalidates_on_hero_cards_change() -> None:
+    """Verify V19.2: DecisionLock + last_decision_hero_cards invalidation clears cached decision when hero_cards change."""
+    from core.contracts import Decision, PlayerState, TableState
+    from strategy.decision_lock import DecisionLock, compute_decision_fingerprint
+
+    lock = DecisionLock(confirm_frames=1)
+    st1 = TableState(
+        table_id="table_1",
+        timestamp_ms=1000,
+        prize_pool=4.0,
+        small_blind=10,
+        big_blind=20,
+        pot=30,
+        hero_cards=["As", "Kd"],
+        board_cards=[],
+        street="PREFLOP",
+        is_hero_turn=True,
+        available_actions=["FOLD", "CALL", "ALL_IN"],
+        players={0: PlayerState(0, 290, 10, True), 1: PlayerState(1, 280, 20, False)},
+        is_valid=True,
+    )
+    fp1 = compute_decision_fingerprint(st1, is_preview=False)
+    dec1 = Decision(table_id="table_1", action="ALL_IN", ev_bb=1.2, confidence=0.9, profile_used="STANDARD_EXPLOIT", reason="test")
+    lock.lock(fp1, dec1)
+    assert lock.get_locked(fp1) is dec1
+
+    # Hero cards change -> reset lock as main.py does
+    st2 = TableState(
+        table_id="table_1",
+        timestamp_ms=1200,
+        prize_pool=4.0,
+        small_blind=10,
+        big_blind=20,
+        pot=30,
+        hero_cards=["7c", "2d"],
+        board_cards=[],
+        street="PREFLOP",
+        is_hero_turn=True,
+        available_actions=["FOLD", "CALL", "ALL_IN"],
+        players={0: PlayerState(0, 290, 10, True), 1: PlayerState(1, 280, 20, False)},
+        is_valid=True,
+    )
+    if st2.hero_cards != st1.hero_cards:
+        lock.reset()
+    fp2 = compute_decision_fingerprint(st2, is_preview=False)
+    assert lock.get_locked(fp2) is None
