@@ -1,5 +1,12 @@
 # Poker Genius — Dziennik Postępu Prac (Progress Log)
 
+## V19.2.1 — Usunięcie Weta Nicka w `_seat_matches()` (`feature/v19-strategy-gtopen`, 2026-11-28)
+- W `VisionPipeline._seat_matches()` ([vision/pipeline.py](file:///c:/Users/leonk/Desktop/porjekty/poker%20genius/vision/pipeline.py)) usunięto weto nicka (`nk_sc < 0.45`), przez które biały badge `Fold` lub fioletowy pasek czasu potrafiły odrzucić dopasowanie górnego awatara `>= 0.90`.
+- `nk_sc` służy teraz wyłącznie jako miękki tie-breaker (`+ 0.05 * nk_sc`) przy wyborze najlepszego stołu spośród kandydatów spełniających `av_sc >= min_avatar`.
+- Zaktualizowano `test_same_avatar_different_nick_separates_tables` w [tests/test_vision.py](file:///c:/Users/leonk/Desktop/porjekty/poker%20genius/tests/test_vision.py) (brak weta przy `Fold` + tie-breaking między 2 stołami o tym samym awatarze).
+
+---
+
 ## V19.2 — Przebudowa Identyfikacji Stołów (Górny Awatar BGR + Nick), Ochrona Trackera przy Przeskoku i Fizyczny Slot UI (`feature/v19-strategy-gtopen`, 2026-11-28)
 
 ### 1. Wdrożone zmiany

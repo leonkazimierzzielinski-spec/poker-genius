@@ -1580,7 +1580,7 @@ def test_avatar_hybrid_resolution_dimmed_and_shifted(tmp_path: Path) -> None:
 
 
 def test_same_avatar_different_nick_separates_tables(tmp_path: Path) -> None:
-    """Verify V19.2: identical default avatars are separated when high-contrast nicknames differ."""
+    """Verify V19.2.1: high avatar similarity is never vetoed by occluded/Fold nick, and nick breaks ties between 2 matching tables."""
     cfg_file = tmp_path / "cfg.json"
     with cfg_file.open("w", encoding="utf-8") as f:
         json.dump({"rois": {}}, f)
@@ -1590,7 +1590,6 @@ def test_same_avatar_different_nick_separates_tables(tmp_path: Path) -> None:
 
     def _make_frame(nick1: str, nick2: str) -> np.ndarray:
         fr = np.full((600, 1000, 3), 25, dtype=np.uint8)
-        # Same default avatar for both tables
         cv2.circle(fr, (320, 105), 16, (180, 180, 180), -1)
         cv2.circle(fr, (680, 105), 16, (180, 180, 180), -1)
         cv2.putText(fr, nick1, (275, 148), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2)
@@ -1599,11 +1598,20 @@ def test_same_avatar_different_nick_separates_tables(tmp_path: Path) -> None:
 
     fa = _make_frame("PLAYER_ONE", "SHARK_99")
     fb = _make_frame("FISH_XYZ", "NIT_777")
+    fa_fold = _make_frame("Fold", "SHARK_99")
 
     assert pipeline.resolve_table_id(fa, rect) == "table_1"
-    assert pipeline.resolve_table_id(fb, rect) == "table_1"
-    assert pipeline.resolve_table_id(fb, rect) == "table_1"
+    # High avatar similarity must NOT be vetoed by Fold badge / different nick
+    assert pipeline.resolve_table_id(fa_fold, rect) == "table_1"
+    assert pipeline.last_table_transition_pending is False
+
+    # Seed table_2 with identical avatars but different nicks, then verify tie-breaker picks the right table
+    sig_b = pipeline.compute_opponents_signature(fb, effective_rect=rect)
+    pipeline._table_signatures["table_2"] = sig_b
+    pipeline._table_last_seen["table_2"] = pipeline._table_counter
+
     assert pipeline.resolve_table_id(fb, rect) == "table_2"
+    assert pipeline.resolve_table_id(fa, rect) == "table_1"
 
 
 def test_pending_new_table_does_not_poison_active_tracker(tmp_path: Path) -> None:

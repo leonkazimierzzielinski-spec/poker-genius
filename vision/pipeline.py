@@ -379,17 +379,18 @@ class VisionPipeline:
         saved_seat: tuple[np.ndarray, np.ndarray | None],
         min_avatar: float = 0.80,
     ) -> tuple[bool, float]:
-        """Match a seat by upper avatar BGR similarity, with nick tie-breaker for identical default avatars."""
+        """Match a seat by upper avatar BGR similarity; nick similarity only boosts score as a tie-breaker."""
         cur_av, cur_nick = cur_seat
         sav_av, sav_nick = saved_seat
         av_sc = self._avatar_similarity(cur_av, sav_av)
         if av_sc < min_avatar:
             return (False, av_sc)
-        if av_sc >= 0.90 and cur_nick is not None and sav_nick is not None:
+        score = av_sc
+        if cur_nick is not None and sav_nick is not None:
             nk_sc = self._nick_similarity(cur_nick, sav_nick)
-            if nk_sc < 0.45:
-                return (False, 0.0)
-        return (True, av_sc)
+            if nk_sc > 0.0:
+                score += 0.05 * nk_sc
+        return (True, score)
 
     def compute_opponents_signature(
         self,
