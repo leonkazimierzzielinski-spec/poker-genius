@@ -2,13 +2,28 @@
 
 from core.constants import TOTAL_CHIPS, VALID_BLIND_LEVELS
 from core.contracts import TableState
+from core.game_profile import GameModeProfile
 
 
 class StateValidator:
     """Validates TableState frames for chip conservation, card uniqueness, and blinds monotonicity."""
 
-    def __init__(self, total_chips: int = TOTAL_CHIPS) -> None:
-        self.total_chips = total_chips
+    def __init__(
+        self,
+        total_chips: int = TOTAL_CHIPS,
+        profile: GameModeProfile | None = None,
+    ) -> None:
+        self.profile = profile
+        if profile is not None:
+            self.total_chips = profile.total_chips
+            self.max_seats = profile.max_seats
+            self.valid_blind_levels = profile.valid_blind_levels
+            self.enforce_chip_conservation = profile.enforce_chip_conservation
+        else:
+            self.total_chips = total_chips
+            self.max_seats = 3
+            self.valid_blind_levels = VALID_BLIND_LEVELS
+            self.enforce_chip_conservation = True
         self._last_blinds: dict[str, tuple[int, int]] = {}
         self._pending_lower_blinds: dict[str, tuple[tuple[int, int], int]] = {}
 
@@ -28,8 +43,8 @@ class StateValidator:
 
         # Rule 1: Chip conservation (== total_chips, default 900)
         # Supports 3-max (3 active players) and Heads-Up (2 active players, 1 eliminated)
-        if len(state.players) != 3:
-            errors.append(f"Expected 3 players, got {len(state.players)}")
+        if len(state.players) != self.max_seats and self.enforce_chip_conservation:
+            errors.append(f"Expected {self.max_seats} players, got {len(state.players)}")
 
         has_negative_chips = False
         if state.pot < 0:
@@ -47,8 +62,10 @@ class StateValidator:
         valid_players = [p for p in state.players.values() if p.stack is not None]
         none_stack_players = [p for p in state.players.values() if p.stack is None]
 
+        if not self.enforce_chip_conservation:
+            pass
         # Case A: 3-max (all 3 players have stacks)
-        if len(valid_players) == 3:
+        elif len(valid_players) == self.max_seats:
             if not has_negative_chips:
                 chip_sum = state.pot + sum(p.stack + p.current_bet for p in valid_players)
                 chip_sum_pot_stacks = state.pot + sum(p.stack for p in valid_players)

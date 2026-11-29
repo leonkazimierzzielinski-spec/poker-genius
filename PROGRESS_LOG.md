@@ -1,5 +1,31 @@
 # Poker Genius — Dziennik Postępu Prac (Progress Log)
 
+## V20 — Architektura Modułowa, Systemowy Silnik Preflop/cEV i Baza SQLite (`feature/v20-architecture-and-strategy`, 2026-11-29)
+
+### 1. Wdrożone zmiany (5 Filarów)
+1. **Filar 1 — `GameModeProfile` i dekompozycja `main.py` ([core/game_profile.py](file:///c:/Users/leonk/Desktop/porjekty/poker%20genius/core/game_profile.py), [strategy/spot_resolver.py](file:///c:/Users/leonk/Desktop/porjekty/poker%20genius/strategy/spot_resolver.py), [strategy/ev_evaluator.py](file:///c:/Users/leonk/Desktop/porjekty/poker%20genius/strategy/ev_evaluator.py), [state/validator.py](file:///c:/Users/leonk/Desktop/porjekty/poker%20genius/state/validator.py)):**
+   - Utworzono `GameModeProfile` + `STAKE_JAQKPOT_3MAX` oraz opcjonalny parametr `profile` w `StateValidator.__init__` (gotowe pod przyszłe 6-max/8-max MTT z `enforce_chip_conservation=False`).
+   - Wydzielono `determine_preflop_spot`, `determine_postflop_spot`, `is_hero_in_position_postflop` do `strategy/spot_resolver.py` (naprawiono routing Heads-Up: `HU_SB` i `HU_BB_VS_SHOVE`) oraz `evaluate_candidates` do `strategy/ev_evaluator.py`, zachowując pełne re-eksporty w `main.py`.
+2. **Filar 2 — Systemowy generator tabel preflop i audytor monotoniczności ([tools/build_preflop_tables.py](file:///c:/Users/leonk/Desktop/porjekty/poker%20genius/tools/build_preflop_tables.py), [tests/test_preflop_sanity.py](file:///c:/Users/leonk/Desktop/porjekty/poker%20genius/tests/test_preflop_sanity.py)):**
+   - Zapisano backup `data/preflop_tables/nash_3max.v19_old.json` i wygenerowano deterministycznie `data/preflop_tables/nash_3max.json` dla `4, 6, 8, 10, 12, 15, 20 BB` × `14` spotów (zero dziur w parach/broadwayach, spójne EV i monotoniczność `HU_SB >= SB_OPEN >= BTN_OPEN`).
+3. **Filar 3 — Czysty cEV/GTO + bezpieczny `ExploitEngine` ([strategy/exploit.py](file:///c:/Users/leonk/Desktop/porjekty/poker%20genius/strategy/exploit.py), [strategy/decision_maker.py](file:///c:/Users/leonk/Desktop/porjekty/poker%20genius/strategy/decision_maker.py)):**
+   - Bramkowanie `value_shove_boost_bb` (`evs["ALL_IN"] > 0.05` i na postflopie `>= best_other_ev - 0.15`) oraz `Sizing Tell (1BB)` (`evs["ALL_IN"] > 0.0` lub `max_ev > 0.15`).
+   - Ostrożne exploity z `OpponentStats` aktywowane dopiero od `hands_seen >= 8` i ograniczone do `±0.12 BB` (`NIT`, `CALLING_STATION`, `MANIAC`).
+4. **Filar 4 — Warstwa tożsamości i lokalna baza SQLite ([state/player_identity.py](file:///c:/Users/leonk/Desktop/porjekty/poker%20genius/state/player_identity.py), [storage/session_db.py](file:///c:/Users/leonk/Desktop/porjekty/poker%20genius/storage/session_db.py), [tools/session_stats.py](file:///c:/Users/leonk/Desktop/porjekty/poker%20genius/tools/session_stats.py)):**
+   - Utworzono interfejs `PlayerIdentityResolver` + `SeatAvatarIdentityResolver` (64-bitowy dHash górnego awatara).
+   - Utworzono `SessionDB` (SQLite WAL: `tournaments`, `hands`, `players` + `Win%`, `ROI%`, `cEV/game`, `get_opponent_stats`) oraz raport CLI `tools/session_stats.py`.
+5. **Filar 5 — Tryb 1 okna i niezawodne zamykanie turniejów ([main.py](file:///c:/Users/leonk/Desktop/porjekty/poker%20genius/main.py), [ui/hud.py](file:///c:/Users/leonk/Desktop/porjekty/poker%20genius/ui/hud.py)):**
+   - Zintegrowano `SessionDB` i `SeatAvatarIdentityResolver` w `processing_loop()` (1-klatkowy `WIN` przy `hero_stack >= 880 & pot == 0`, 2-klatkowy `LOSS` przy `hero_stack == 0 & pot == 0`, finalizacja przy eksmisji LRU, starcie nowej gry i w `finally`).
+   - Dodano wyświetlanie tagów archetypów rywali (`opponent_tags`, np. `[NIT (12r)]`) w panelu szczegółów HUD.
+
+### 2. Testy i weryfikacja
+- Dodano `tests/test_preflop_sanity.py` (2 testy) i `tests/test_v20_architecture.py` (7 testów).
+- Pełny wynik `pytest -v tests/`: **191 passed in 7.56s (100% sukcesu)**.
+- `python tools/verify_postflop_v17.py`: wszystkie 4 klatki testowe przeszły poprawnie (`0.2–34.1 ms`).
+- `python tools/session_stats.py --db data/poker_genius.db`: raport CLI działa poprawnie.
+
+---
+
 ## V19.2.1 — Usunięcie Weta Nicka w `_seat_matches()` (`feature/v19-strategy-gtopen`, 2026-11-28)
 - W `VisionPipeline._seat_matches()` ([vision/pipeline.py](file:///c:/Users/leonk/Desktop/porjekty/poker%20genius/vision/pipeline.py)) usunięto weto nicka (`nk_sc < 0.45`), przez które biały badge `Fold` lub fioletowy pasek czasu potrafiły odrzucić dopasowanie górnego awatara `>= 0.90`.
 - `nk_sc` służy teraz wyłącznie jako miękki tie-breaker (`+ 0.05 * nk_sc`) przy wyborze najlepszego stołu spośród kandydatów spełniających `av_sc >= min_avatar`.

@@ -823,7 +823,7 @@ def test_determine_preflop_spot_heads_up():
             2: SimpleNamespace(seat_id=2, is_dealer=False, current_bet=0, stack=None, is_active=False, status_text="SIT_OUT"),
         },
     )
-    assert determine_preflop_spot(state_hu_hero_dealer) == "SB_OPEN"
+    assert determine_preflop_spot(state_hu_hero_dealer) == "HU_SB"
 
     # 2. Opponent is Dealer (Seat 1) -> Hero is BB
     # 2a. Opponent limps (bet=40 == BB) -> BB_ISO_VS_LIMP
@@ -857,7 +857,7 @@ def test_determine_preflop_spot_heads_up():
             2: SimpleNamespace(seat_id=2, is_dealer=False, current_bet=0, stack=None, is_active=False, status_text="SIT_OUT"),
         },
     )
-    assert determine_preflop_spot(state_hu_opp_shove) == "BB_VS_SB_SHOVE"
+    assert determine_preflop_spot(state_hu_opp_shove) == "HU_BB_VS_SHOVE"
 
 
 # ---------------------------------------------------------------------------
@@ -966,7 +966,7 @@ def test_determine_preflop_spot_btn_vs_shove():
         big_blind=20,
     )
     spot_hu_shove = determine_preflop_spot(state_hu_btn_vs_shove)
-    assert spot_hu_shove == "BB_VS_SB_SHOVE"
+    assert spot_hu_shove == "HU_BB_VS_SHOVE"
 
 
 # ---------------------------------------------------------------------------

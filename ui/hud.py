@@ -2037,6 +2037,13 @@ class HudOverlay(QWidget):
             if not p:
                 continue
             name = p.get("name") or ("Ty (S0)" if sid == 0 else f"Rywal {sid} (S{sid})")
+            opp_tags = (summary.get("opponent_tags") or {}) if summary else {}
+            opp_tag = opp_tags.get(sid) or opp_tags.get(str(sid))
+            opp_tag_html = (
+                f' <span style="color:#38bdf8; font-size:10px;">[{opp_tag}]</span>'
+                if opp_tag
+                else ""
+            )
             is_dealer = bool(p.get("is_dealer", False))
             d_tag = ' <span style="color:#f59e0b; font-weight:bold;">[D]</span>' if is_dealer else ""
             stack = p.get("stack")
@@ -2049,11 +2056,11 @@ class HudOverlay(QWidget):
 
             if folded:
                 row_style = "color: #64748b; background-color: rgba(255, 255, 255, 0.02);"
-                name_cell = f"<s>{name}</s>{d_tag}"
+                name_cell = f"<s>{name}</s>{opp_tag_html}{d_tag}"
                 act_cell = '<span style="color: #ef4444; font-weight: bold;">FOLD</span>'
             else:
                 row_style = "color: #f8fafc;"
-                name_cell = f"{name}{d_tag}"
+                name_cell = f"{name}{opp_tag_html}{d_tag}"
                 act_cell = f'<span style="color: #e2e8f0;">{last_act}</span>'
 
             rows.append(f"""

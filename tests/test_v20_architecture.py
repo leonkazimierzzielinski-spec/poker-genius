@@ -1,0 +1,317 @@
+"""V20 architecture unit tests: GameModeProfile, spot_resolver, ExploitEngine, SessionDB, PlayerIdentityResolver."""
+
+from __future__ import annotations
+
+import queue
+import threading
+import time
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import cv2
+import numpy as np
+
+from core.contracts import PlayerState, TableState
+from core.game_profile import GameModeProfile, STAKE_JAQKPOT_3MAX
+from main import processing_loop
+from state.player_identity import SeatAvatarIdentityResolver
+from state.validator import StateValidator
+from storage.session_db import SessionDB
+from strategy.exploit import ExploitEngine
+from strategy.multiplier_adapter import ProfileModifiers
+from strategy.spot_resolver import determine_preflop_spot
+
+
+def test_game_profile_defaults_and_validator_integration() -> None:
+    assert STAKE_JAQKPOT_3MAX.name == "STAKE_JAQKPOT_3MAX"
+    assert STAKE_JAQKPOT_3MAX.max_seats == 3
+    assert STAKE_JAQKPOT_3MAX.total_chips == 900
+    assert STAKE_JAQKPOT_3MAX.seat_ids == (0, 1, 2)
+    assert STAKE_JAQKPOT_3MAX.valid_buy_ins == (0.5, 2.0, 10.0, 50.0)
+
+    # Custom 6-max MTT profile with chip conservation disabled
+    mtt_profile = GameModeProfile(
+        name="MTT_6MAX",
+        max_seats=6,
+        starting_stack=1000,
+        total_chips=6000,
+        enforce_chip_conservation=False,
+    )
+    assert mtt_profile.seat_ids == (0, 1, 2, 3, 4, 5)
+    val = StateValidator(profile=mtt_profile)
+    st = TableState(
+        table_id="mtt_1",
+        timestamp_ms=1000,
+        prize_pool=100,
+        small_blind=10,
+        big_blind=20,
+        pot=50,
+        hero_cards=["As", "Kd"],
+        board_cards=[],
+        street="PREFLOP",
+        is_hero_turn=True,
+        available_actions=["FOLD", "CALL", "RAISE"],
+        players={
+            0: PlayerState(0, 1200, 0, True),
+            1: PlayerState(1, 800, 10, False),
+            2: PlayerState(2, 1500, 20, False),
+            3: PlayerState(3, 950, 0, False),
+        },
+        is_valid=False,
+    )
+    ok, errs = val.validate(st)
+    assert ok is True, f"Expected valid MTT state with enforce_chip_conservation=False, got {errs}"
+
+
+def test_hu_spot_routing_uses_hu_sb_and_hu_bb_vs_shove() -> None:
+    # HU: Hero on BTN/SB (dealer), BB has posted 20 -> HU_SB
+    st_hu_open = SimpleNamespace(
+        big_blind=20,
+        players={
+            0: SimpleNamespace(seat_id=0, stack=440, current_bet=10, is_dealer=True, is_active=True),
+            1: SimpleNamespace(seat_id=1, stack=430, current_bet=20, is_dealer=False, is_active=True),
+            2: SimpleNamespace(seat_id=2, stack=None, current_bet=0, is_dealer=False, is_active=False, status_text="ELIMINATED"),
+        },
+    )
+    assert determine_preflop_spot(st_hu_open) == "HU_SB"
+
+    # HU: Hero on BB, opponent shoves -> HU_BB_VS_SHOVE
+    st_hu_bb_shove = SimpleNamespace(
+        big_blind=20,
+        players={
+            0: SimpleNamespace(seat_id=0, stack=430, current_bet=20, is_dealer=False, is_active=True),
+            1: SimpleNamespace(seat_id=1, stack=0, current_bet=450, is_dealer=True, is_active=True, status_text="ALL_IN"),
+            2: SimpleNamespace(seat_id=2, stack=None, current_bet=0, is_dealer=False, is_active=False, status_text="ELIMINATED"),
+        },
+    )
+    assert determine_preflop_spot(st_hu_bb_shove) == "HU_BB_VS_SHOVE"
+
+
+def test_exploit_never_turns_negative_all_in_into_shove() -> None:
+    engine = ExploitEngine()
+    mods = ProfileModifiers(
+        profile_name="LOOSE_CALLERS",
+        steal_boost_bb=0.0,
+        value_shove_boost_bb=0.10,
+    )
+    st = SimpleNamespace(
+        street="FLOP",
+        big_blind=20,
+        players={
+            0: SimpleNamespace(seat_id=0, current_bet=0, is_active=True),
+            1: SimpleNamespace(seat_id=1, current_bet=20, is_active=True),  # 1 BB weak bet
+        },
+    )
+    evs_in = {"CALL": 0.05, "ALL_IN": -0.10, "FOLD": 0.0}
+    evs_out, _ = engine.apply_exploits(evs_in, st, mods, spot="BTN_vs_BB_SRP")
+    assert evs_out["ALL_IN"] <= 0.0, f"Negative ALL_IN (-0.10) must NEVER become positive: {evs_out['ALL_IN']}"
+
+
+def test_exploit_opponent_stats_gated_by_sample_size_and_capped() -> None:
+    engine = ExploitEngine()
+    mods = ProfileModifiers(
+        profile_name="STANDARD_EXPLOIT",
+        steal_boost_bb=0.0,
+        value_shove_boost_bb=0.0,
+    )
+    st_open = SimpleNamespace(
+        street="PREFLOP",
+        big_blind=20,
+        players={
+            0: SimpleNamespace(seat_id=0, current_bet=0, is_active=True),
+            1: SimpleNamespace(seat_id=1, current_bet=10, is_active=True),
+            2: SimpleNamespace(seat_id=2, current_bet=20, is_active=True),
+        },
+    )
+    evs_base = {"MIN_RAISE": 0.30, "FOLD": 0.0}
+
+    # 1. Sample size < 8 -> zero adjustment
+    evs_small, _ = engine.apply_exploits(
+        evs_base,
+        st_open,
+        mods,
+        spot="BTN_OPEN",
+        opponent_stats={1: {"hands_seen": 7, "vpip": 0.15, "fold_to_bet": 0.80}},
+    )
+    assert evs_small["MIN_RAISE"] == 0.30
+
+    # 2. Sample size >= 8 with 2 NITs -> capped at +0.12 BB max
+    evs_nit, _ = engine.apply_exploits(
+        evs_base,
+        st_open,
+        mods,
+        spot="BTN_OPEN",
+        opponent_stats={
+            1: {"hands_seen": 12, "vpip": 0.18, "fold_to_bet": 0.75},
+            2: {"hands_seen": 10, "vpip": 0.20, "fold_to_bet": 0.70},
+        },
+    )
+    assert 0.30 < evs_nit["MIN_RAISE"] <= 0.42 + 1e-6
+
+    # 3. CALLING_STATION -> reduces bluff <= 0.10 and boosts value >= 0.40 (<= 0.12)
+    st_post = SimpleNamespace(
+        street="FLOP",
+        big_blind=20,
+        players={0: SimpleNamespace(seat_id=0, current_bet=0, is_active=True), 1: SimpleNamespace(seat_id=1, current_bet=0, is_active=True)},
+    )
+    evs_cs, _ = engine.apply_exploits(
+        {"CHECK": 0.20, "BET_30": 0.05, "BET_MED": 0.50},
+        st_post,
+        mods,
+        spot="BTN_vs_BB_SRP",
+        opponent_stats={1: {"hands_seen": 10, "vpip": 0.75, "fold_to_bet": 0.15}},
+    )
+    assert evs_cs["BET_30"] < 0.05
+    assert 0.50 < evs_cs["BET_MED"] <= 0.62 + 1e-6
+
+    # 4. MANIAC -> boosts borderline CALL (<= 0.12)
+    st_face = SimpleNamespace(
+        street="FLOP",
+        big_blind=20,
+        players={0: SimpleNamespace(seat_id=0, current_bet=0, is_active=True), 1: SimpleNamespace(seat_id=1, current_bet=40, is_active=True)},
+    )
+    evs_man, _ = engine.apply_exploits(
+        {"CALL": 0.02, "FOLD": 0.0},
+        st_face,
+        mods,
+        spot="BTN_vs_BB_SRP",
+        opponent_stats={1: {"hands_seen": 15, "vpip": 0.55, "pfr": 0.50, "agg_factor": 4.0, "fold_to_bet": 0.35}},
+    )
+    assert 0.02 < evs_man["CALL"] <= 0.14 + 1e-6
+
+
+def test_session_db_records_hands_stats_roi_and_cev(tmp_path: Path) -> None:
+    db = SessionDB(db_path=tmp_path / "test_session.db")
+    try:
+        # Tournament 1: WIN ($2 buy-in, $4 prize)
+        db.start_tournament("t1", "table_1", buy_in=2.0, prize_pool=4.0)
+        for h in range(1, 9):
+            hand_sum = {
+                "hand_number": h,
+                "timestamp_ms": 1000 * h,
+                "blinds": "10/20",
+                "hero_cards": ["As", "Kd"],
+                "board_cards": ["Ah", "7c", "2d"],
+                "pot": 60,
+                "starting_stacks": {0: 300, 1: 300, 2: 300},
+                "players": {
+                    0: {"name": "Hero", "start_stack": 300},
+                    1: {"name": "Villain1", "folded": True},
+                    2: {"name": "Villain2", "folded": True},
+                },
+                "action_log": [
+                    {"street": "PREFLOP", "seat_id": 0, "action": "RAISE", "amount": 40},
+                    {"street": "PREFLOP", "seat_id": 1, "action": "FOLD", "amount": 0},
+                    {"street": "PREFLOP", "seat_id": 2, "action": "FOLD", "amount": 0},
+                ],
+                "result": {"hero_net_delta": 30, "hero_end_stack": 300 + 30 * h, "winner_seat": 0},
+            }
+            db.record_completed_hand("t1", hand_sum, {1: ("t1:S1", "aaaa1111bbbb2222"), 2: ("t1:S2", "cccc3333dddd4444")})
+
+        opp1 = db.get_opponent_stats("t1:S1")
+        assert opp1["hands_seen"] == 8
+        assert opp1["archetype"] == "NIT"
+
+        db.finalize_tournament("t1", hero_end_chips=900, prize_pool=4.0, buy_in=2.0)
+
+        # Tournament 2: LOSS ($2 buy-in, $6 prize)
+        db.start_tournament("t2", "table_1", buy_in=2.0, prize_pool=6.0)
+        db.record_completed_hand(
+            "t2",
+            {
+                "hand_number": 1,
+                "timestamp_ms": 9000,
+                "blinds": "10/20",
+                "players": {0: {"start_stack": 300}, 1: {}},
+                "action_log": [],
+                "result": {"hero_net_delta": -300, "hero_end_stack": 0, "winner_seat": 1},
+            },
+        )
+        db.finalize_tournament("t2", hero_end_chips=0, prize_pool=6.0, buy_in=2.0)
+
+        summary = db.get_session_summary()
+        assert summary["tournaments_total"] == 2
+        assert summary["wins"] == 1
+        assert summary["losses"] == 1
+        assert summary["win_rate_pct"] == 50.0
+        assert summary["total_buy_in"] == 4.0
+        assert summary["total_prize_won"] == 4.0
+        assert summary["net_profit_usd"] == 0.0
+        assert summary["roi_pct"] == 0.0
+        assert summary["avg_cev_per_game"] == -30.0
+        assert summary["total_hands"] == 9
+    finally:
+        db.close()
+
+
+def test_player_identity_resolver_stable_dhash() -> None:
+    resolver = SeatAvatarIdentityResolver()
+    img = np.full((997, 1757, 3), 30, dtype=np.uint8)
+    cv2.circle(img, (int(0.32 * 1757), int(0.17 * 997)), 24, (220, 140, 40), -1)
+    cv2.rectangle(img, (int(0.30 * 1757), int(0.15 * 997)), (int(0.34 * 1757), int(0.19 * 997)), (255, 255, 255), 2)
+
+    pkey1, dhash1 = resolver.resolve_player_key("tourney_1", 1, img)
+    pkey2, dhash2 = resolver.resolve_player_key("tourney_1", 1, img)
+    assert pkey1 == "tourney_1:S1"
+    assert pkey1 == pkey2
+    assert dhash1 is not None and len(dhash1) == 16
+    assert dhash1 == dhash2
+
+
+def test_processing_loop_finalizes_tournament_in_session_db(tmp_path: Path) -> None:
+    """Verify fast 1-frame WIN finalization (hero_stack >= 880 & pot == 0) in SessionDB."""
+    db = SessionDB(db_path=tmp_path / "loop_sess.db")
+    frame_q: queue.Queue = queue.Queue()
+    stop_ev = threading.Event()
+    trackers: dict = {}
+
+    st_win = TableState(
+        table_id="table_1",
+        timestamp_ms=2000,
+        prize_pool=4.0,
+        small_blind=10,
+        big_blind=20,
+        pot=0,
+        hero_cards=[],
+        board_cards=[],
+        street="WAITING_FOR_TURN",
+        is_hero_turn=False,
+        available_actions=[],
+        players={
+            0: PlayerState(0, 900, 0, True),
+            1: PlayerState(1, None, 0, False, is_active=False, status_text="ELIMINATED"),
+            2: PlayerState(2, None, 0, False, is_active=False, status_text="ELIMINATED"),
+        },
+        is_valid=True,
+    )
+    mock_pipeline = MagicMock()
+    mock_pipeline.anchor_template = None
+    mock_pipeline._last_canonical_table = None
+    mock_pipeline.last_table_transition_pending = False
+    mock_pipeline.last_evicted_table_id = None
+    mock_pipeline.last_detected_buy_in = {"table_1": 2.0}
+    mock_pipeline.process_frame.return_value = st_win
+
+    mock_validator = MagicMock()
+    mock_validator.validate.return_value = (True, [])
+
+    t = threading.Thread(
+        target=processing_loop,
+        args=(frame_q, mock_pipeline, mock_validator, trackers, None, None, None, None, None, None, stop_ev),
+        kwargs={"headless": True, "is_live": False, "session_db": db},
+        daemon=True,
+    )
+    t.start()
+    frame_q.put(np.zeros((100, 100, 3), dtype=np.uint8))
+    time.sleep(0.25)
+    stop_ev.set()
+    frame_q.put(None)
+    t.join(timeout=2.0)
+
+    db2 = SessionDB(db_path=tmp_path / "loop_sess.db")
+    summary = db2.get_session_summary()
+    db2.close()
+    assert summary["tournaments_total"] == 1
+    assert summary["wins"] == 1
+    assert summary["net_profit_usd"] == 2.0

@@ -39,6 +39,7 @@ class DecisionMaker:
         confidence: float = 0.95,
         paid_places: int = 1,
         allow_preview: bool = False,
+        opponent_stats: dict[int, dict[str, Any]] | None = None,
     ) -> Any:
         """
         Produce a pure deterministic decision with exploitative modifications.
@@ -121,6 +122,7 @@ class DecisionMaker:
             state=state,
             modifiers=modifiers,
             spot=spot,
+            opponent_stats=opponent_stats,
         )
 
         if to_call == 0 or not facing_bet or (has_check and to_call == 0):
@@ -130,10 +132,10 @@ class DecisionMaker:
             street == "PREFLOP"
             or spot in (
                 "BTN_OPEN", "SB_OPEN", "SB_BVB", "HU_SB",
-                "BB_VS_LIMP", "BB_ISO_VS_LIMP", "BB_VS_MR",
+                "BB_VS_LIMP", "BB_ISO_VS_LIMP", "BB_VS_MR", "HU_BB_VS_MR",
                 "BB_VS_BTN_RAISE", "BB_VS_SB_RAISE", "SB_VS_BTN_RAISE",
                 "BB_VS_BTN_SHOVE", "BB_VS_SB_SHOVE", "SB_VS_BTN_SHOVE",
-                "BB_VS_SHOVE", "SB_VS_BTN",
+                "BB_VS_SHOVE", "HU_BB_VS_SHOVE", "SB_VS_BTN",
             )
         )
         eff_thresh = (
