@@ -22,6 +22,10 @@ class SessionDB:
         with self._lock:
             self._conn.execute("PRAGMA journal_mode=WAL;")
             self._init_schema()
+            self._conn.execute(
+                "DELETE FROM tournaments WHERE COALESCE(hands_count, 0) = 0 AND hero_result = 'UNKNOWN'"
+            )
+            self._conn.commit()
 
     def _init_schema(self) -> None:
         self._conn.executescript(
@@ -145,7 +149,7 @@ class SessionDB:
         self,
         tournament_uid: str,
         hand_summary: dict[str, Any],
-        seat_player_keys: dict[int, tuple[str, str | None]] | None = None,
+        seat_player_keys: dict[int, tuple[Any, ...]] | None = None,
     ) -> None:
         if not hand_summary:
             return
@@ -160,7 +164,15 @@ class SessionDB:
         p0 = players_map.get(0, {})
         hero_start_stack = int(p0.get("start_stack") or hand_summary.get("starting_stacks", {}).get(0) or 300)
         res = hand_summary.get("result") or {}
-        hero_delta = int(res.get("hero_net_delta", 0) or 0)
+        deltas = res.get("deltas") or {}
+        if 0 in deltas:
+            hero_delta = int(deltas[0] or 0)
+        elif "0" in deltas:
+            hero_delta = int(deltas["0"] or 0)
+        elif "hero_net_delta" in res:
+            hero_delta = int(res.get("hero_net_delta", 0) or 0)
+        else:
+            hero_delta = int(res.get("hero_end_stack", hero_start_stack) or hero_start_stack) - hero_start_stack
         hero_end_stack = int(res.get("hero_end_stack", hero_start_stack + hero_delta) or (hero_start_stack + hero_delta))
         winner_seat = res.get("winner_seat")
 
@@ -208,11 +220,14 @@ class SessionDB:
                 if not p_info or p_info.get("eliminated"):
                     continue
                 if seat_player_keys and sid in seat_player_keys:
-                    pkey, av_hash = seat_player_keys[sid]
+                    tup = seat_player_keys[sid]
+                    pkey = tup[0]
+                    av_hash = tup[1] if len(tup) > 1 else None
+                    disp_override = tup[2] if len(tup) > 2 else None
                 else:
-                    pkey, av_hash = f"{tournament_uid}:S{sid}", None
+                    pkey, av_hash, disp_override = f"{tournament_uid}:S{sid}", None, None
 
-                display_name = str(p_info.get("name", f"Seat {sid}"))
+                display_name = str(disp_override or p_info.get("name") or f"Seat {sid}")
                 seat_actions = [
                     e for e in action_log
                     if e.get("seat_id", e.get("seat")) == sid
@@ -251,6 +266,11 @@ class SessionDB:
                         fold_to_bet_opp, fold_to_bet_cnt, agg_bets_raises, agg_calls, last_seen_ts
                     ) VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(player_key) DO UPDATE SET
+                        display_name = CASE
+                            WHEN excluded.display_name NOT LIKE 'Rywal %' AND excluded.display_name NOT LIKE 'Seat %'
+                            THEN excluded.display_name
+                            ELSE players.display_name
+                        END,
                         avatar_hash = COALESCE(excluded.avatar_hash, players.avatar_hash),
                         hands_seen = players.hands_seen + 1,
                         vpip_cnt = players.vpip_cnt + excluded.vpip_cnt,
@@ -291,7 +311,7 @@ class SessionDB:
         now_ts = time.time()
         with self._lock:
             row = self._conn.execute(
-                "SELECT buy_in, prize_pool, hero_start_chips, status FROM tournaments WHERE tournament_uid = ?",
+                "SELECT buy_in, prize_pool, hero_start_chips, hands_count, status FROM tournaments WHERE tournament_uid = ?",
                 (tournament_uid,),
             ).fetchone()
             if row is None:
@@ -302,6 +322,7 @@ class SessionDB:
             eff_buy_in = float(buy_in) if buy_in is not None else (float(row["buy_in"]) if row["buy_in"] is not None else 0.0)
             eff_prize = float(prize_pool) if prize_pool is not None else (float(row["prize_pool"]) if row["prize_pool"] is not None else 0.0)
             end_chips = int(hero_end_chips) if hero_end_chips is not None else 0
+            hands_cnt = int(row["hands_count"] or 0)
 
             if end_chips >= 750:
                 hero_result = "WIN"
@@ -312,6 +333,14 @@ class SessionDB:
             else:
                 hero_result = "UNKNOWN"
                 net_profit = 0.0
+
+            if hands_cnt == 0 and hero_result == "UNKNOWN":
+                self._conn.execute(
+                    "DELETE FROM tournaments WHERE tournament_uid = ?",
+                    (tournament_uid,),
+                )
+                self._conn.commit()
+                return
 
             self._conn.execute(
                 """
@@ -388,15 +417,26 @@ class SessionDB:
             "archetype": archetype,
         }
 
+    def delete_ghost_tournaments(self) -> int:
+        """Delete empty ghost tournaments (0 hands and UNKNOWN result)."""
+        with self._lock:
+            cur = self._conn.execute(
+                "DELETE FROM tournaments WHERE COALESCE(hands_count, 0) = 0 AND hero_result = 'UNKNOWN'"
+            )
+            self._conn.commit()
+            return int(cur.rowcount or 0)
+
     def get_session_summary(self, since_ts: float | None = None) -> dict[str, Any]:
         with self._lock:
             if since_ts is not None:
                 rows = self._conn.execute(
-                    "SELECT * FROM tournaments WHERE started_ts >= ?",
+                    "SELECT * FROM tournaments WHERE (COALESCE(hands_count, 0) > 0 OR hero_result IN ('WIN', 'LOSS')) AND started_ts >= ?",
                     (since_ts,),
                 ).fetchall()
             else:
-                rows = self._conn.execute("SELECT * FROM tournaments").fetchall()
+                rows = self._conn.execute(
+                    "SELECT * FROM tournaments WHERE (COALESCE(hands_count, 0) > 0 OR hero_result IN ('WIN', 'LOSS'))"
+                ).fetchall()
 
         total = len(rows)
         wins = sum(1 for r in rows if r["hero_result"] == "WIN")

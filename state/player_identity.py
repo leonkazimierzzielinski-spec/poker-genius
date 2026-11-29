@@ -1,11 +1,22 @@
-"""Player identity resolution layer (tournament-scoped in V20, extensible to cross-tournament OCR)."""
+"""Player identity resolution layer (3b cross-tournament via lazy RapidOCR + avatar dHash fallback)."""
 
 from __future__ import annotations
 
+import re
 from abc import ABC, abstractmethod
+from typing import Any
 
 import cv2
 import numpy as np
+
+try:
+    from vision.ocr import _mask_white_stack_text
+except ImportError:
+    _mask_white_stack_text = None  # type: ignore[assignment]
+
+_ACTION_WORDS = frozenset({
+    "fold", "check", "call", "raise", "bet", "allin", "all-in", "sitout", "sit out", "out", "empty",
+})
 
 
 class PlayerIdentityResolver(ABC):
@@ -55,7 +66,127 @@ def compute_upper_avatar_dhash(
 
 
 class SeatAvatarIdentityResolver(PlayerIdentityResolver):
-    """V20 identity resolver: scoped per tournament+seat, storing upper avatar dHash for future cross-tournament linking."""
+    """V20.1 identity resolver: lazy RapidOCR nick -> 'nick:<alnum>' (3b), with tournament+seat + dHash fallback."""
+
+    def __init__(self, ocr_engine: Any = None) -> None:
+        self._ocr_engine = ocr_engine
+        self._ocr_load_attempted = ocr_engine is not None
+        self._nick_cache: dict[tuple[str, int], tuple[str, str | None]] = {}
+
+    def _get_ocr_engine(self) -> Any:
+        if self._ocr_engine is not None:
+            return self._ocr_engine
+        if self._ocr_load_attempted:
+            return None
+        self._ocr_load_attempted = True
+        try:
+            from rapidocr_onnxruntime import RapidOCR
+            self._ocr_engine = RapidOCR()
+        except Exception:
+            self._ocr_engine = None
+        return self._ocr_engine
+
+    @staticmethod
+    def _extract_clean_nick_crop(
+        canonical_table: np.ndarray | None,
+        seat_id: int,
+    ) -> np.ndarray | None:
+        if canonical_table is None or canonical_table.size == 0 or seat_id not in (1, 2):
+            return None
+        th, tw = canonical_table.shape[:2]
+        y1 = max(0, int(0.228 * th))
+        y2 = min(th, int(0.262 * th))
+        if seat_id == 1:
+            x1 = max(0, int(0.265 * tw))
+            x2 = min(tw, int(0.378 * tw))
+        else:
+            x1 = max(0, int(0.622 * tw))
+            x2 = min(tw, int(0.735 * tw))
+        if y2 <= y1 or x2 <= x1:
+            return None
+        crop = canonical_table[y1:y2, x1:x2]
+        if crop.size == 0:
+            return None
+        cleaned = _mask_white_stack_text(crop) if _mask_white_stack_text is not None else crop
+        gray = cv2.cvtColor(cleaned, cv2.COLOR_BGR2GRAY) if cleaned.ndim == 3 else cleaned
+        if float(np.std(gray)) < 6.0:
+            return None
+        p50 = float(np.percentile(gray, 50))
+        p98 = float(np.percentile(gray, 98))
+        if p98 < 150.0 or (p98 - p50) < 25.0:
+            return None
+        white_ratio = float(np.mean(gray > 130))
+        if white_ratio < 0.01 or white_ratio > 0.85:
+            return None
+        return cleaned
+
+    @staticmethod
+    def _parse_ocr_nick(raw_result: Any) -> str | None:
+        if raw_result is None:
+            return None
+        texts: list[str] = []
+        if isinstance(raw_result, str):
+            texts.append(raw_result)
+        elif isinstance(raw_result, tuple) and raw_result:
+            # RapidOCR returns ([(box, text, conf), ...], elapse)
+            items = raw_result[0]
+            if isinstance(items, list):
+                for item in items:
+                    if isinstance(item, (list, tuple)) and len(item) >= 2 and isinstance(item[1], str):
+                        texts.append(item[1])
+        elif isinstance(raw_result, list):
+            for item in raw_result:
+                if isinstance(item, (list, tuple)) and len(item) >= 2 and isinstance(item[1], str):
+                    texts.append(item[1])
+                elif isinstance(item, str):
+                    texts.append(item)
+
+        if not texts:
+            return None
+        cand = " ".join(t.strip() for t in texts if t.strip()).strip()
+        alnum = re.sub(r"[^A-Za-z0-9]", "", cand)
+        if len(alnum) < 3:
+            return None
+        if cand.lower().strip() in _ACTION_WORDS or alnum.lower() in _ACTION_WORDS:
+            return None
+        return cand
+
+    def resolve_player_identity(
+        self,
+        tournament_uid: str,
+        seat_id: int,
+        canonical_table: np.ndarray | None,
+    ) -> tuple[str, str | None, str | None]:
+        """Return (player_key, avatar_hash, display_name) with 1-shot cached RapidOCR per seat."""
+        avatar_hash = compute_upper_avatar_dhash(canonical_table, seat_id) if seat_id in (1, 2) else None
+        fallback_key = f"{tournament_uid}:S{seat_id}"
+
+        if seat_id not in (1, 2):
+            return fallback_key, None, None
+
+        cache_key = (tournament_uid, seat_id)
+        if cache_key in self._nick_cache:
+            cached_key, cached_name = self._nick_cache[cache_key]
+            return cached_key, avatar_hash, cached_name
+
+        ocr = self._get_ocr_engine()
+        if ocr is not None and canonical_table is not None:
+            clean_crop = self._extract_clean_nick_crop(canonical_table, seat_id)
+            if clean_crop is not None:
+                try:
+                    raw = ocr(clean_crop)
+                except Exception:
+                    raw = None
+                nick = self._parse_ocr_nick(raw)
+                if nick is not None:
+                    norm = re.sub(r"[^a-z0-9]", "", nick.lower())
+                    pkey = f"nick:{norm}"
+                    self._nick_cache[cache_key] = (pkey, nick)
+                    return pkey, avatar_hash, nick
+                # Clean crop was OCR'd and yielded no valid nick -> cache fallback so OCR runs max once
+                self._nick_cache[cache_key] = (fallback_key, None)
+
+        return fallback_key, avatar_hash, None
 
     def resolve_player_key(
         self,
@@ -63,6 +194,5 @@ class SeatAvatarIdentityResolver(PlayerIdentityResolver):
         seat_id: int,
         canonical_table: np.ndarray | None,
     ) -> tuple[str, str | None]:
-        player_key = f"{tournament_uid}:S{seat_id}"
-        avatar_hash = compute_upper_avatar_dhash(canonical_table, seat_id) if seat_id in (1, 2) else None
-        return player_key, avatar_hash
+        pkey, avatar_hash, _ = self.resolve_player_identity(tournament_uid, seat_id, canonical_table)
+        return pkey, avatar_hash

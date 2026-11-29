@@ -168,16 +168,23 @@ class VisionPipeline:
             return cand
 
         if cand > prev:
+            is_one_step = (
+                is_exact
+                and prev in VALID_BLIND_LEVELS
+                and cand in VALID_BLIND_LEVELS
+                and VALID_BLIND_LEVELS.index(cand) == VALID_BLIND_LEVELS.index(prev) + 1
+            )
             # Partial match cannot jump more than 1 step in VALID_BLIND_LEVELS
             if not is_exact and prev in VALID_BLIND_LEVELS and cand in VALID_BLIND_LEVELS:
                 if VALID_BLIND_LEVELS.index(cand) > VALID_BLIND_LEVELS.index(prev) + 1:
                     self._pending_blinds.pop(table_id, None)
                     return prev
 
+            req_frames = 2 if is_one_step else 3
             pend_val, pend_cnt = self._pending_blinds.get(table_id, (None, 0))
             pend_cnt = pend_cnt + 1 if pend_val == cand else 1
             self._pending_blinds[table_id] = (cand, pend_cnt)
-            if pend_cnt >= 3:
+            if pend_cnt >= req_frames:
                 self._last_valid_blinds[table_id] = cand
                 self._pending_blinds.pop(table_id, None)
                 return cand
@@ -406,6 +413,16 @@ class VisionPipeline:
         sig_s2 = self._extract_seat_signature(table_image, 2, effective_rect) if s2_present else None
         return (sig_s1, sig_s2)
 
+    def remove_table_signature(self, table_id: str) -> None:
+        """Remove cached signature and blinds state for a manually closed table."""
+        self._table_signatures.pop(table_id, None)
+        self._table_last_seen.pop(table_id, None)
+        if self._active_resolved_table_id == table_id:
+            self._active_resolved_table_id = next(iter(self._table_signatures.keys()), None)
+        self._pending_table_switch = None
+        self._pending_new_sig = None
+        self.reset_table_blinds(table_id)
+
     def resolve_table_id(
         self,
         frame: np.ndarray,
@@ -414,6 +431,7 @@ class VisionPipeline:
         has_anchor: bool = True,
         s1_present: bool = True,
         s2_present: bool = True,
+        allow_new_table: bool = True,
     ) -> str:
         """Resolve table_id via hybrid upper-avatar BGR + nick tie-breaker.
 
@@ -494,6 +512,9 @@ class VisionPipeline:
             return best_id
 
         # Unmatched signature -> 3-frame debounce before allocating/evicting new table
+        if not allow_new_table:
+            return fallback_tid
+
         same_pending_new = False
         if (
             self._pending_table_switch is not None
@@ -643,8 +664,10 @@ class VisionPipeline:
         # Resolve table_id based on hybrid upper-avatar + nick signature if allowed
         self.last_table_transition_pending = False
         if allow_table_resolution and table_id == "table_1":
+            s0_pres = _seat_present(0)
             s1_pres = _seat_present(1)
             s2_pres = _seat_present(2)
+            has_valid_stacks = (sum(1 for p in (s0_pres, s1_pres, s2_pres) if p) >= 2) if "seat_0_stack" in rois else True
             table_id = self.resolve_table_id(
                 table_image,
                 effective_rect,
@@ -652,6 +675,7 @@ class VisionPipeline:
                 has_anchor=anchor_found,
                 s1_present=s1_pres,
                 s2_present=s2_pres,
+                allow_new_table=has_valid_stacks,
             )
 
         # 1. Hero actions & active timer bar (evaluated early to gate board cards recognition)

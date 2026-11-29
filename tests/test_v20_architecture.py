@@ -315,3 +315,117 @@ def test_processing_loop_finalizes_tournament_in_session_db(tmp_path: Path) -> N
     assert summary["tournaments_total"] == 1
     assert summary["wins"] == 1
     assert summary["net_profit_usd"] == 2.0
+
+
+def test_session_db_cev_reads_tracker_deltas_and_prunes_ghost_tournaments(tmp_path: Path) -> None:
+    """Verify V20.1: SessionDB reads result.deltas[0] for cEV and deletes 0-hand UNKNOWN ghost tournaments."""
+    db = SessionDB(db_path=tmp_path / "cev_ghost.db")
+    try:
+        db.start_tournament("t_real", "table_1", buy_in=2.0, prize_pool=4.0)
+        db.record_completed_hand(
+            "t_real",
+            {
+                "hand_number": 1,
+                "timestamp_ms": 1000,
+                "blinds": "10/20",
+                "players": {0: {"start_stack": 300}, 1: {}},
+                "action_log": [],
+                "result": {"deltas": {0: 120, 1: -120}, "hero_end_stack": 420, "winner_seat": 0},
+            },
+        )
+        db.finalize_tournament("t_real", hero_end_chips=900, prize_pool=4.0, buy_in=2.0)
+
+        # Ghost tournament: 0 hands, mid-stack UNKNOWN -> must be deleted on finalize
+        db.start_tournament("t_ghost", "table_2", buy_in=2.0, prize_pool=4.0)
+        db.finalize_tournament("t_ghost", hero_end_chips=300, prize_pool=4.0, buy_in=2.0)
+
+        summary = db.get_session_summary()
+        assert summary["tournaments_total"] == 1
+        assert summary["wins"] == 1
+        assert summary["avg_cev_per_game"] == 120.0
+    finally:
+        db.close()
+
+
+def test_player_identity_uses_nick_key_for_cross_tournament_3b(tmp_path: Path) -> None:
+    """Verify V20.1: RapidOCR nick produces persistent 'nick:<alnum>' across tournaments so stats accumulate."""
+    mock_ocr = MagicMock(return_value=([([[0, 0], [50, 0], [50, 15], [0, 15]], "Ahmadzaa", 0.98)], 0.01))
+    resolver = SeatAvatarIdentityResolver(ocr_engine=mock_ocr)
+
+    img = np.full((997, 1757, 3), 25, dtype=np.uint8)
+    cv2.circle(img, (int(0.32 * 1757), int(0.17 * 997)), 20, (220, 140, 40), -1)
+    cv2.putText(img, "Ahmadzaa", (int(0.27 * 1757), int(0.25 * 997)), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
+
+    pk1, av1, name1 = resolver.resolve_player_identity("tourney_A", 1, img)
+    pk2, av2, name2 = resolver.resolve_player_identity("tourney_B", 1, img)
+    assert pk1 == "nick:ahmadzaa"
+    assert pk2 == "nick:ahmadzaa"
+    assert name1 == "Ahmadzaa"
+    assert name2 == "Ahmadzaa"
+    # Second call within same tournament must use cache (0 extra OCR calls)
+    resolver.resolve_player_identity("tourney_A", 1, img)
+    assert mock_ocr.call_count == 2  # once for tourney_A, once for tourney_B
+
+    # Accumulate stats across both tournaments in SessionDB under 'nick:ahmadzaa'
+    db = SessionDB(db_path=tmp_path / "3b_stats.db")
+    try:
+        db.start_tournament("tourney_A", "table_1", buy_in=2.0)
+        db.record_completed_hand(
+            "tourney_A",
+            {
+                "hand_number": 1,
+                "players": {0: {"start_stack": 300}, 1: {"name": "Ahmadzaa"}},
+                "action_log": [{"street": "PREFLOP", "seat_id": 1, "action": "RAISE", "amount": 40}],
+                "result": {"deltas": {0: -20}, "hero_end_stack": 280},
+            },
+            {1: (pk1, av1, name1)},
+        )
+        db.start_tournament("tourney_B", "table_1", buy_in=2.0)
+        db.record_completed_hand(
+            "tourney_B",
+            {
+                "hand_number": 1,
+                "players": {0: {"start_stack": 300}, 1: {"name": "Ahmadzaa"}},
+                "action_log": [{"street": "PREFLOP", "seat_id": 1, "action": "CALL", "amount": 20}],
+                "result": {"deltas": {0: 40}, "hero_end_stack": 340},
+            },
+            {1: (pk2, av2, name2)},
+        )
+        st = db.get_opponent_stats("nick:ahmadzaa")
+        assert st["hands_seen"] == 2
+        assert st["vpip"] == 1.0
+    finally:
+        db.close()
+
+
+def test_hud_manual_close_releases_virtual_table() -> None:
+    """Verify V20.1: manual table close clears HUD card/managed_tables and VisionPipeline signature."""
+    from PySide6.QtWidgets import QApplication
+    from core.contracts import Decision
+    from ui.hud import HudBridge, HudOverlay
+    from vision.pipeline import VisionPipeline
+
+    app = QApplication.instance() or QApplication([])
+    bridge = HudBridge()
+    hud = HudOverlay(bridge=bridge)
+    pipe = VisionPipeline()
+    pipe._table_signatures["table_2"] = (None, None)
+    pipe._table_last_seen["table_2"] = 5
+
+    removed: list[str] = []
+    bridge.table_removed_by_user.connect(lambda tid: (removed.append(tid), pipe.remove_table_signature(tid)))
+
+    hud.on_decision_updated(
+        Decision(table_id="table_2", action="CALL", ev_bb=0.4, confidence=0.9, profile_used="STANDARD_EXPLOIT", reason="t"),
+        1.0,
+        "",
+    )
+    assert "table_2" in hud.table_widgets
+    hud.remove_table_by_user("table_2")
+    app.processEvents()
+
+    assert "table_2" not in hud.managed_tables
+    assert "table_2" not in hud.table_widgets
+    assert removed == ["table_2"]
+    assert "table_2" not in pipe._table_signatures
+    hud.close()

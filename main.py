@@ -438,6 +438,11 @@ def processing_loop(
                 )
             except Exception:
                 pass
+        if st is not None and hud_bridge is not None and hasattr(hud_bridge, "table_removed"):
+            try:
+                hud_bridge.table_removed.emit(tid)
+            except Exception:
+                pass
 
     def _get_opp_stats_and_tags(tid: str) -> tuple[dict[int, dict[str, Any]], dict[int, str]]:
         stats_map: dict[int, dict[str, Any]] = {}
@@ -472,6 +477,12 @@ def processing_loop(
 
     def _on_table_removed_by_user(tid: str) -> None:
         managed_tables.pop(tid, None)
+        _finalize_session_tournament(tid, last_hero_stacks.get(tid))
+        if hasattr(pipeline, "remove_table_signature"):
+            try:
+                pipeline.remove_table_signature(tid)
+            except Exception:
+                pass
         if validator is not None:
             validator.reset_table(tid)
         if hand_recorder is not None and tid in trackers:
@@ -487,6 +498,8 @@ def processing_loop(
         tournament_end_confirm.pop(tid, None)
         finalized_tournament_tables.discard(tid)
         decision_snap_counts.pop(tid, None)
+        last_known_stacks.pop(tid, None)
+        auto_buy_in_state.pop(tid, None)
 
     def _on_table_adjust_5arg(tid: str, dx: int, dy: int, sx: float, sy: float) -> None:
         if tid in managed_tables:
@@ -1017,13 +1030,29 @@ def processing_loop(
                 if TableTracker is not None and not is_rabbit_break:
                     if resolved_tid not in trackers:
                         trackers[resolved_tid] = TableTracker(resolved_tid, bet_confirm_frames=2)
-                    t_uid = _ensure_tournament_started(resolved_tid, state)
-                    if identity_resolver is not None:
+                    stacks_present = sum(
+                        1 for p in getattr(state, "players", {}).values()
+                        if getattr(p, "stack", None) is not None
+                    )
+                    t_uid = tournament_uids.get(resolved_tid)
+                    if t_uid is None and (is_valid or stacks_present >= 2):
+                        t_uid = _ensure_tournament_started(resolved_tid, state)
+                    if t_uid is not None and identity_resolver is not None:
                         skeys = seat_player_keys.setdefault(resolved_tid, {})
                         for sid_r in (1, 2):
-                            if sid_r not in skeys or (skeys[sid_r][1] is None and canonical_img is not None):
+                            cur_tup = skeys.get(sid_r)
+                            need_resolve = (
+                                cur_tup is None
+                                or (len(cur_tup) < 3 or cur_tup[2] is None)
+                                and canonical_img is not None
+                            )
+                            if need_resolve:
                                 try:
-                                    skeys[sid_r] = identity_resolver.resolve_player_key(t_uid, sid_r, canonical_img)
+                                    if hasattr(identity_resolver, "resolve_player_identity"):
+                                        skeys[sid_r] = identity_resolver.resolve_player_identity(t_uid, sid_r, canonical_img)
+                                    else:
+                                        pk, avh = identity_resolver.resolve_player_key(t_uid, sid_r, canonical_img)
+                                        skeys[sid_r] = (pk, avh, None)
                                 except Exception:
                                     pass
                     state, events = trackers[resolved_tid].update(state)
@@ -1039,7 +1068,7 @@ def processing_loop(
                         last_active_decisions.pop(resolved_tid, None)
                         last_spots.pop(resolved_tid, None)
                         if getattr(trackers[resolved_tid], "last_completed_hand", None):
-                            if session_db is not None and hasattr(session_db, "record_completed_hand"):
+                            if t_uid is not None and session_db is not None and hasattr(session_db, "record_completed_hand"):
                                 try:
                                     session_db.record_completed_hand(
                                         t_uid,
@@ -1479,25 +1508,22 @@ def processing_loop(
                             decision, getattr(state, "street", "PREFLOP"), getattr(state, "timestamp_ms", 0)
                         )
                         if hud_bridge is not None and hasattr(hud_bridge, "hand_summary_updated"):
-                            hud_summary_tid = ui_slot_id if is_single_window_mode else resolved_tid
                             h_sum_payload = trackers[resolved_tid].get_hand_summary()
+                            skeys_cur = seat_player_keys.get(resolved_tid, {})
+                            for sid_n in (1, 2):
+                                tup_n = skeys_cur.get(sid_n)
+                                if tup_n and len(tup_n) >= 3 and tup_n[2]:
+                                    if sid_n in h_sum_payload.get("players", {}):
+                                        h_sum_payload["players"][sid_n]["name"] = f"{tup_n[2]} (S{sid_n})"
                             _, cur_tags = _get_opp_stats_and_tags(resolved_tid)
                             if cur_tags:
                                 h_sum_payload["opponent_tags"] = cur_tags
-                            hud_bridge.hand_summary_updated.emit(hud_summary_tid, h_sum_payload)
+                            hud_bridge.hand_summary_updated.emit(resolved_tid, h_sum_payload)
                     except Exception:
                         pass
 
                 if hud_bridge is not None and hasattr(hud_bridge, "decision_updated"):
-                    ui_decision = decision
-                    if is_single_window_mode and resolved_tid != ui_slot_id:
-                        ui_decision = copy(decision)
-                        ui_decision.table_id = ui_slot_id
-                        ui_decision.reason = f"[{resolved_tid}] {getattr(decision, 'reason', '')}"
-                    elif is_single_window_mode and getattr(decision, "table_id", ui_slot_id) != ui_slot_id:
-                        ui_decision = copy(decision)
-                        ui_decision.table_id = ui_slot_id
-                    hud_bridge.decision_updated.emit(ui_decision, latency_ms, scan_summary)
+                    hud_bridge.decision_updated.emit(decision, latency_ms, scan_summary)
 
                 if hud_bridge is not None and hasattr(hud_bridge, "action_bar_updated"):
                     amount_chips = getattr(decision, "sizing_chips", None)

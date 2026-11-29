@@ -2112,3 +2112,37 @@ def test_tracker_new_hand_on_dealer_change_without_prev_cards():
     assert any(e.event_type == "NEW_HAND" for e in events)
     assert tracker.current_hand["players"][0]["invested_total"] == 0
     assert all(e.get("amount", 0) != 40 for e in tracker.current_hand["action_log"])
+
+
+def test_validator_conservation_error_includes_raw_breakdown() -> None:
+    """Verify V20.1: Chip conservation failed error includes P=, S=, B= raw breakdown."""
+    from core.contracts import PlayerState, TableState
+    from state.validator import StateValidator
+
+    val = StateValidator()
+    st = TableState(
+        table_id="table_1",
+        timestamp_ms=1000,
+        prize_pool=4.0,
+        small_blind=10,
+        big_blind=20,
+        pot=60,
+        hero_cards=["As", "Kd"],
+        board_cards=[],
+        street="PREFLOP",
+        is_hero_turn=True,
+        available_actions=["FOLD", "CALL", "RAISE"],
+        players={
+            0: PlayerState(0, 300, 0, True),
+            1: PlayerState(1, 290, 10, False),
+            2: PlayerState(2, 260, 0, False),
+        },
+        is_valid=False,
+    )
+    ok, errs = val.validate(st)
+    assert ok is False
+    assert len(errs) == 1
+    assert "Chip conservation failed: 920 != 900" in errs[0]
+    assert "P=60" in errs[0]
+    assert "S=[300, 290, 260]" in errs[0]
+    assert "B=[0, 10, 0]" in errs[0]

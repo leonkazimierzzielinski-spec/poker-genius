@@ -17,6 +17,7 @@ from __future__ import annotations
 import ctypes
 import inspect
 import sys
+import time
 from typing import Any
 
 from PySide6.QtCore import QObject, QPoint, QRect, QRectF, Qt, Signal, Slot, QTimer
@@ -939,6 +940,8 @@ class HudOverlay(QWidget):
             "table_1": {"search_region": None, "adjust": (0, 0, 1.0, 1.0)}
         }
         self._removed_table_ids: set[str] = set()
+        self._removed_table_cooldown: dict[str, float] = {}
+        self.active_table_id: str | None = None
         self.editing_table_id: str | None = None
         self._pre_edit_adjust: tuple[int, int, float, float] = (0, 0, 1.0, 1.0)
         self.hand_summaries: dict[str, dict[str, Any]] = {}
@@ -1620,12 +1623,10 @@ class HudOverlay(QWidget):
         self.adjustSize()
 
     def remove_table_by_user(self, table_id: str) -> None:
-        """Remove a managed table by user action."""
-        if len(self.managed_tables) <= 1:
-            return
+        """Remove a managed table by user action (allowed for any table including the last one)."""
         if self.editing_table_id == table_id:
             self.cancel_table_calibration()
-        self._removed_table_ids.add(table_id)
+        self._removed_table_cooldown[table_id] = time.monotonic() + 1.5
         self.managed_tables.pop(table_id, None)
         self.remove_table(table_id)
         self._update_table_delete_buttons_visibility()
@@ -1635,9 +1636,8 @@ class HudOverlay(QWidget):
         self._clamp_to_screen()
 
     def _update_table_delete_buttons_visibility(self) -> None:
-        can_delete = len(self.managed_tables) > 1
         for btn in self.table_delete_buttons.values():
-            btn.setVisible(can_delete)
+            btn.setVisible(True)
 
     def start_table_calibration(self, table_id: str) -> None:
         """Open calibration panel for a specific table."""
@@ -2143,6 +2143,10 @@ class HudOverlay(QWidget):
         table_id = getattr(decision, "table_id", "table_1")
         if table_id in self._removed_table_ids:
             return
+        if self._removed_table_cooldown.get(table_id, 0.0) > time.monotonic():
+            return
+        self._removed_table_cooldown.pop(table_id, None)
+        self.active_table_id = table_id
         if table_id not in self.managed_tables:
             self.managed_tables[table_id] = {
                 "search_region": None,
@@ -2256,7 +2260,7 @@ class HudOverlay(QWidget):
         card_html = f"""
         <div data-action="{action}" style="background-color: rgba(255, 255, 255, 0.06); border-radius: 6px; padding: 8px; margin-top: 2px;">
             <div style="font-size: 10px; color: #94a3b8; margin-bottom: 3px;">
-                <b>{table_id}</b> &bull; <span style="color: #fbbf24;">{self._format_buy_in_str()}</span> &bull; <span style="color: #60a5fa;">{profile_used}</span>
+                <b>{table_id}</b> <span style="color:#22c55e; font-size:9px; font-weight:bold;">● AKTYWNY</span> &bull; <span style="color: #fbbf24;">{self._format_buy_in_str()}</span> &bull; <span style="color: #60a5fa;">{profile_used}</span>
             </div>
             {cards_row_html}
             <table width="100%" cellpadding="0" cellspacing="0" style="margin-bottom: 2px;">
@@ -2359,7 +2363,7 @@ class HudOverlay(QWidget):
                 }
             """)
             btn_del.clicked.connect(lambda checked=False, tid=table_id: self.remove_table_by_user(tid))
-            btn_del.setVisible(len(self.managed_tables) > 1)
+            btn_del.setVisible(True)
             hl.addWidget(btn_del)
 
             header_w.setVisible(self.show_details)
@@ -2383,6 +2387,14 @@ class HudOverlay(QWidget):
             self.details_widgets[table_id] = detail_label
 
         self.table_widgets[table_id].setText(card_html)
+        for tid_w, w_lbl in self.table_widgets.items():
+            if tid_w == self.active_table_id:
+                w_lbl.setStyleSheet("border: 2px solid #22c55e; border-radius: 6px;")
+            else:
+                w_lbl.setStyleSheet(
+                    "border: 1px solid rgba(148, 163, 184, 0.25); border-radius: 6px; "
+                    "background-color: rgba(15, 23, 42, 0.55);"
+                )
 
         if table_id in self.details_widgets:
             details_html = self._render_details_html(table_id)

@@ -70,7 +70,12 @@ class StateValidator:
                 chip_sum = state.pot + sum(p.stack + p.current_bet for p in valid_players)
                 chip_sum_pot_stacks = state.pot + sum(p.stack for p in valid_players)
                 if chip_sum != self.total_chips and chip_sum_pot_stacks != self.total_chips:
-                    errors.append(f"Chip conservation failed: {chip_sum} != {self.total_chips}")
+                    stacks_list = [state.players[sid].stack for sid in sorted(state.players.keys())]
+                    bets_list = [state.players[sid].current_bet for sid in sorted(state.players.keys())]
+                    errors.append(
+                        f"Chip conservation failed: {chip_sum} != {self.total_chips} "
+                        f"(P={state.pot} S={stacks_list} B={bets_list})"
+                    )
 
         # Case B: at least 1 player has stack is None (All-In player or Heads-Up eliminated player)
         elif len(none_stack_players) >= 1:

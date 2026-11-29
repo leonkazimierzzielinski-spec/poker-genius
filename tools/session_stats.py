@@ -37,11 +37,15 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Display Poker Genius SQLite session statistics")
     parser.add_argument("--db", default="data/poker_genius.db", help="Path to SQLite database")
     parser.add_argument("--hours", type=float, default=None, help="Filter last N hours")
+    parser.add_argument("--clean", action="store_true", help="Delete empty ghost tournaments before reporting")
     args = parser.parse_args()
 
     db_path = Path(args.db)
     db = SessionDB(db_path=db_path)
     try:
+        if args.clean:
+            deleted = db.delete_ghost_tournaments()
+            print(f"Cleaned {deleted} ghost tournament(s).")
         since_ts = (time.time() - args.hours * 3600.0) if args.hours else None
         summary = db.get_session_summary(since_ts=since_ts)
         print(format_session_report(summary))

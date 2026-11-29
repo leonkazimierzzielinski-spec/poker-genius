@@ -1,5 +1,27 @@
 # Poker Genius — Dziennik Postępu Prac (Progress Log)
 
+## V20.1 — Nicki RapidOCR (`3b`), Widok Wszystkich Stołów w HUD z `×`, Czyste cEV/Turnieje SQLite i Diagnostyka `INVALID` (`feature/v20-architecture-and-strategy`, 2026-11-29)
+
+### 1. Wdrożone zmiany
+1. **Naprawa `SessionDB` i gating alokacji stołów ([storage/session_db.py](file:///c:/Users/leonk/Desktop/porjekty/poker%20genius/storage/session_db.py), [tools/session_stats.py](file:///c:/Users/leonk/Desktop/porjekty/poker%20genius/tools/session_stats.py), [vision/pipeline.py](file:///c:/Users/leonk/Desktop/porjekty/poker%20genius/vision/pipeline.py), [main.py](file:///c:/Users/leonk/Desktop/porjekty/poker%20genius/main.py)):**
+   - W `record_completed_hand()` odczyt zmiany żetonów Hero pobiera `result.deltas[0]` (z fallbackiem na `deltas["0"]`, `hero_net_delta` oraz `hero_end_stack - hero_start_stack`).
+   - W `finalize_tournament()` puste widmowe turnieje (`hands_count == 0` i `UNKNOWN`) są usuwane z tabeli `tournaments`, a `get_session_summary()` filtruje `hands_count > 0 OR hero_result IN ('WIN', 'LOSS')`. Dodano `delete_ghost_tournaments()` (wywoływane w `__init__` oraz przez `--clean` w `tools/session_stats.py`).
+   - W `VisionPipeline.resolve_table_id(..., allow_new_table=...)` i `main.py` zablokowano tworzenie nowego `table_N` oraz startowanie turnieju przed odczytaniem przynajmniej 2 stacków.
+2. **Prawdziwe nicki rywali (`RapidOCR`) + trwałe klucze `3b` ([state/player_identity.py](file:///c:/Users/leonk/Desktop/porjekty/poker%20genius/state/player_identity.py), [main.py](file:///c:/Users/leonk/Desktop/porjekty/poker%20genius/main.py)):**
+   - W `SeatAvatarIdentityResolver` dodano leniwy `RapidOCR` (uruchamiany maksymalnie raz na fotel w turnieju, wyłącznie na czystym ROI nicka po `_mask_white_stack_text()`), generujący trwały `player_key = "nick:<lowercase_alnum>"` między turniejami oraz `display_name` wyświetlany w tabeli szczegółów HUD i zapisywany w `SessionDB`.
+3. **Wszystkie aktywne stoły w `HudOverlay` + ręczne zamykanie `×` ([ui/hud.py](file:///c:/Users/leonk/Desktop/porjekty/poker%20genius/ui/hud.py), [main.py](file:///c:/Users/leonk/Desktop/porjekty/poker%20genius/main.py)):**
+   - `ActionBarOverlay` nadal używa wyłącznie fizycznego `ui_slot_id` (`"table_1"`), natomiast `HudOverlay` renderuje wszystkie aktywne stoły pod `resolved_tid` z podświetleniem bieżącego stołu (`● AKTYWNY` + zielona ramka) i przygaszeniem stołów w tle.
+   - Przycisk `×` działa na każdym stole (również ostatnim), finalizując turniej w `SessionDB` i usuwając sygnaturę z `VisionPipeline.remove_table_signature()`; zakończone automatycznie turnieje są usuwane z HUD przez `table_removed`.
+4. **Diagnostyka `INVALID` i szybszy skok blindów ([state/validator.py](file:///c:/Users/leonk/Desktop/porjekty/poker%20genius/state/validator.py), [vision/pipeline.py](file:///c:/Users/leonk/Desktop/porjekty/poker%20genius/vision/pipeline.py)):**
+   - Błąd `Chip conservation failed` zawiera teraz surowe wartości `(P=... S=[...] B=[...])`.
+   - W `_normalize_blinds()` skok o dokładnie 1 poziom w górę w `VALID_BLIND_LEVELS` (np. `10/20 → 15/30`) wymaga teraz **2 kolejnych klatek** (skoki o `>1` poziom nadal wymagają 3 klatek).
+
+### 2. Testy i weryfikacja
+- Dodano 4 nowe testy jednostkowe (`test_session_db_cev_reads_tracker_deltas_and_prunes_ghost_tournaments`, `test_player_identity_uses_nick_key_for_cross_tournament_3b`, `test_validator_conservation_error_includes_raw_breakdown`, `test_hud_manual_close_releases_virtual_table`).
+- Pełny wynik `pytest -v tests/`: **195 passed in 12.80s (100% sukcesu)**.
+
+---
+
 ## V20 — Architektura Modułowa, Systemowy Silnik Preflop/cEV i Baza SQLite (`feature/v20-architecture-and-strategy`, 2026-11-29)
 
 ### 1. Wdrożone zmiany (5 Filarów)
