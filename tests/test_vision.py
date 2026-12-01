@@ -380,8 +380,12 @@ def test_resolve_table_id_two_games(tmp_path: Path) -> None:
     cv2.rectangle(frame_game_2, (660, 88), (700, 118), (200, 60, 210), -1)
     cv2.putText(frame_game_2, "DAVE_88", (635, 148), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2)
 
+    # 2-frame debounce for registering initial table_1
+    assert pipeline.resolve_table_id(frame_game_1, table_rect) == "table_1"
+    assert pipeline.last_table_transition_pending is True
     t1_first = pipeline.resolve_table_id(frame_game_1, table_rect)
     assert t1_first == "table_1"
+    assert pipeline.last_table_transition_pending is False
 
     # 3-frame debounce for creating new table_2
     assert pipeline.resolve_table_id(frame_game_2, table_rect) == "table_1"
@@ -675,6 +679,7 @@ def test_resolve_table_id_more_than_two_tables(tmp_path: Path) -> None:
     cv2.line(f3, (655, 120), (705, 86), (255, 255, 0), 4)
     cv2.putText(f3, "FRANK_3", (635, 148), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2)
 
+    pipeline.resolve_table_id(f1, table_rect)
     t1 = pipeline.resolve_table_id(f1, table_rect)
     pipeline.resolve_table_id(f2, table_rect)
     pipeline.resolve_table_id(f2, table_rect)
@@ -1516,6 +1521,9 @@ def test_resolve_table_id_by_opponents_and_heads_up(tmp_path: Path) -> None:
     cv2.putText(f_t1, "BOB_NIT", (635, 148), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2)
 
     assert pipeline.resolve_table_id(f_t1, rect) == "table_1"
+    assert pipeline.last_table_transition_pending is True
+    assert pipeline.resolve_table_id(f_t1, rect) == "table_1"
+    assert pipeline.last_table_transition_pending is False
 
     # Table 2: CAROL + DAVE -> 3-frame debounce before creating table_2
     f_t2 = np.full((600, 1000, 3), 25, dtype=np.uint8)
@@ -1530,6 +1538,7 @@ def test_resolve_table_id_by_opponents_and_heads_up(tmp_path: Path) -> None:
 
     # Switch back to known Table 1 -> immediate 1-frame jump
     assert pipeline.resolve_table_id(f_t1, rect) == "table_1"
+    assert pipeline.last_table_transition_pending is False
 
     # Heads-Up on Table 1: Seat 1 disappears (s1_present=False), only BOB_NIT on Seat 2 remains -> stays table_1!
     f_t1_hu = np.full((600, 1000, 3), 25, dtype=np.uint8)
@@ -1553,6 +1562,7 @@ def test_avatar_hybrid_resolution_dimmed_and_shifted(tmp_path: Path) -> None:
     cv2.circle(f1, (680, 105), 16, (40, 210, 160), -1)
     cv2.rectangle(f1, (672, 97), (688, 113), (255, 255, 255), 2)
 
+    assert pipeline.resolve_table_id(f1, rect) == "table_1"
     assert pipeline.resolve_table_id(f1, rect) == "table_1"
 
     # Dim by 45% and shift by (2, 2) px
@@ -1601,6 +1611,7 @@ def test_same_avatar_different_nick_separates_tables(tmp_path: Path) -> None:
     fa_fold = _make_frame("Fold", "SHARK_99")
 
     assert pipeline.resolve_table_id(fa, rect) == "table_1"
+    assert pipeline.resolve_table_id(fa, rect) == "table_1"
     # High avatar similarity must NOT be vetoed by Fold badge / different nick
     assert pipeline.resolve_table_id(fa_fold, rect) == "table_1"
     assert pipeline.last_table_transition_pending is False
@@ -1632,6 +1643,8 @@ def test_pending_new_table_does_not_poison_active_tracker(tmp_path: Path) -> Non
     cv2.rectangle(f2, (660, 88), (700, 118), (240, 50, 200), -1)
 
     assert pipeline.resolve_table_id(f1, rect) == "table_1"
+    assert pipeline.last_table_transition_pending is True
+    assert pipeline.resolve_table_id(f1, rect) == "table_1"
     assert pipeline.last_table_transition_pending is False
 
     # Frame 1 & 2 of new table -> transition pending True
@@ -1643,4 +1656,104 @@ def test_pending_new_table_does_not_poison_active_tracker(tmp_path: Path) -> Non
     # Frame 3 -> confirmed table_2, transition pending False
     assert pipeline.resolve_table_id(f2, rect) == "table_2"
     assert pipeline.last_table_transition_pending is False
+
+
+def test_resolve_table_id_blocks_first_table_when_allow_new_table_false(tmp_path: Path) -> None:
+    """Verify V20.2: empty _table_signatures never registers table_1 when allow_new_table=False."""
+    cfg_file = tmp_path / "cfg.json"
+    with cfg_file.open("w", encoding="utf-8") as f:
+        json.dump({"rois": {}}, f)
+
+    pipeline = VisionPipeline(config_path=cfg_file)
+    rect = (0, 0, 1000, 600)
+
+    f1 = np.full((600, 1000, 3), 25, dtype=np.uint8)
+    cv2.circle(f1, (320, 105), 16, (220, 140, 40), -1)
+    cv2.circle(f1, (680, 105), 16, (40, 210, 160), -1)
+
+    for _ in range(3):
+        tid = pipeline.resolve_table_id(f1, rect, allow_new_table=False)
+        assert tid == "table_1"
+        assert pipeline.last_table_transition_pending is True
+        assert pipeline._table_signatures == {}
+
+    # Now allow_new_table=True -> 2-frame confirmation registers table_1
+    assert pipeline.resolve_table_id(f1, rect, allow_new_table=True) == "table_1"
+    assert pipeline.last_table_transition_pending is True
+    assert pipeline._table_signatures == {}
+
+    assert pipeline.resolve_table_id(f1, rect, allow_new_table=True) == "table_1"
+    assert pipeline.last_table_transition_pending is False
+    assert "table_1" in pipeline._table_signatures
+
+
+def test_resolve_table_id_no_id_collision_after_closing_table_1(tmp_path: Path) -> None:
+    """Verify V20.2: closing table_1 when table_2 exists frees table_1 without colliding with table_2."""
+    cfg_file = tmp_path / "cfg.json"
+    with cfg_file.open("w", encoding="utf-8") as f:
+        json.dump({"rois": {}}, f)
+
+    pipeline = VisionPipeline(config_path=cfg_file)
+    rect = (0, 0, 1000, 600)
+
+    f1 = np.full((600, 1000, 3), 25, dtype=np.uint8)
+    cv2.circle(f1, (320, 105), 16, (220, 140, 40), -1)
+    cv2.circle(f1, (680, 105), 16, (40, 210, 160), -1)
+
+    f2 = np.full((600, 1000, 3), 25, dtype=np.uint8)
+    cv2.rectangle(f2, (300, 88), (340, 118), (30, 50, 240), -1)
+    cv2.rectangle(f2, (660, 88), (700, 118), (240, 50, 200), -1)
+
+    f3 = np.full((600, 1000, 3), 25, dtype=np.uint8)
+    cv2.line(f3, (295, 86), (345, 120), (0, 255, 255), 4)
+    cv2.line(f3, (655, 120), (705, 86), (255, 255, 0), 4)
+
+    # Register table_1 (2 frames) and table_2 (3 frames)
+    pipeline.resolve_table_id(f1, rect)
+    assert pipeline.resolve_table_id(f1, rect) == "table_1"
+    pipeline.resolve_table_id(f2, rect)
+    pipeline.resolve_table_id(f2, rect)
+    assert pipeline.resolve_table_id(f2, rect) == "table_2"
+
+    # Close table_1
+    pipeline.remove_table_signature("table_1")
+    assert set(pipeline._table_signatures.keys()) == {"table_2"}
+    sig_t2_before = pipeline._table_signatures["table_2"]
+
+    # New table f3 arrives -> must get free slot table_1, NOT overwrite table_2!
+    pipeline.resolve_table_id(f3, rect)
+    pipeline.resolve_table_id(f3, rect)
+    new_tid = pipeline.resolve_table_id(f3, rect)
+    assert new_tid == "table_1"
+    assert set(pipeline._table_signatures.keys()) == {"table_1", "table_2"}
+    assert pipeline._table_signatures["table_2"] is sig_t2_before
+    # Table 2 remains resolvable immediately
+    assert pipeline.resolve_table_id(f2, rect) == "table_2"
+    assert pipeline.resolve_table_id(f3, rect) == "table_1"
+
+
+def test_avatar_similarity_handles_3px_shift(tmp_path: Path) -> None:
+    """Verify V20.2: ±3px template tolerance matches shifted and dimmed upper avatars."""
+    cfg_file = tmp_path / "cfg.json"
+    with cfg_file.open("w", encoding="utf-8") as f:
+        json.dump({"rois": {}}, f)
+
+    pipeline = VisionPipeline(config_path=cfg_file)
+    rect = (0, 0, 1000, 600)
+
+    f1 = np.full((600, 1000, 3), 25, dtype=np.uint8)
+    cv2.circle(f1, (320, 105), 18, (220, 140, 40), -1)
+    cv2.rectangle(f1, (310, 95), (330, 115), (255, 255, 255), 2)
+    cv2.circle(f1, (680, 105), 18, (40, 210, 160), -1)
+    cv2.rectangle(f1, (670, 95), (690, 115), (255, 255, 255), 2)
+
+    # Shift by (3, 3) px and dim by 30%
+    f1_shift = np.zeros_like(f1)
+    f1_shift[3:, 3:] = (f1[:-3, :-3].astype(np.float32) * 0.70).astype(np.uint8)
+
+    s1_orig, _ = pipeline.compute_opponents_signature(f1, effective_rect=rect)
+    s1_shift, _ = pipeline.compute_opponents_signature(f1_shift, effective_rect=rect)
+    assert s1_orig is not None and s1_shift is not None
+    assert pipeline._avatar_similarity(s1_shift[0], s1_orig[0]) >= 0.76
+
 

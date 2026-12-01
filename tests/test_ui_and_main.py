@@ -1360,10 +1360,12 @@ def test_hud_buy_in_switch_and_manual_table_add_remove(qapp) -> None:
     assert len(hud.managed_tables) == 1
     assert received_tables_removed == ["table_2"]
 
-    # Removing last remaining table_1 is also allowed (manual × close)
+    # Closing last table_1 closes its card and emits signal while keeping >= 1 physical scanner slot
     hud.remove_table_by_user("table_1")
-    assert "table_1" not in hud.managed_tables
-    assert len(hud.managed_tables) == 0
+    assert "table_1" not in hud.table_widgets
+    assert "table_1" in hud.managed_tables
+    assert len(hud.managed_tables) == 1
+    assert received_tables_removed == ["table_2", "table_1"]
 
     hud.close()
 
@@ -1495,10 +1497,11 @@ def test_remove_table_1_when_table_2_exists(qapp) -> None:
     assert "table_2" in hud._debug_overlay._tables
     assert "table_2" in hud._action_bar_overlay._action_data
 
-    # Removing last remaining table_2 is also allowed (manual × close)
+    # Closing last remaining table_2 removes its UI card and emits signal while keeping >= 1 physical scanner slot
     hud.remove_table_by_user("table_2")
-    assert "table_2" not in hud.managed_tables
-    assert len(hud.managed_tables) == 0
+    assert "table_2" not in hud.table_widgets
+    assert len(hud.managed_tables) == 1
+    assert removed_signals == ["table_1", "table_2"]
 
     hud.close()
 

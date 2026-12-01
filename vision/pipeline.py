@@ -307,12 +307,13 @@ class VisionPipeline:
 
     @staticmethod
     def _avatar_similarity(a: np.ndarray, b: np.ndarray) -> float:
-        """Compute shift-tolerant (±2px) 3-channel BGR normalized cross-correlation for upper avatars."""
+        """Compute shift-tolerant (±3px) 3-channel BGR normalized cross-correlation for upper avatars."""
         if a is None or b is None or a.size == 0 or b.size == 0:
             return 0.0
         if a.shape != b.shape:
             a = cv2.resize(a, (b.shape[1], b.shape[0]), interpolation=cv2.INTER_AREA)
-        tpl = b[2:-2, 2:-2]
+        margin = 3 if (b.shape[0] > 6 and b.shape[1] > 6) else 2
+        tpl = b[margin:-margin, margin:-margin]
         if tpl.size == 0 or float(np.std(tpl)) < 1e-4 or float(np.std(a)) < 1e-4:
             return 0.0
         res = cv2.matchTemplate(a.astype(np.float32), tpl.astype(np.float32), cv2.TM_CCOEFF_NORMED)
@@ -441,6 +442,11 @@ class VisionPipeline:
         """
         self.last_table_transition_pending = False
         fallback_tid = self._active_resolved_table_id or default_table_id
+        if self._table_signatures and fallback_tid not in self._table_signatures:
+            fallback_tid = max(
+                self._table_signatures.keys(),
+                key=lambda t: self._table_last_seen.get(t, 0),
+            )
         if not has_anchor or table_rect is None or frame is None or frame.size == 0:
             return fallback_tid
 
@@ -453,11 +459,38 @@ class VisionPipeline:
         self._table_counter += 1
 
         if not self._table_signatures:
+            if not allow_new_table:
+                self.last_table_transition_pending = True
+                return fallback_tid
+            same_first = False
+            if (
+                self._pending_table_switch is not None
+                and self._pending_table_switch[0] == "__FIRST__"
+                and self._pending_new_sig is not None
+            ):
+                ps1, ps2 = self._pending_new_sig
+                checks_first: list[bool] = []
+                if sig_s1 is not None and ps1 is not None:
+                    ok1, _ = self._seat_matches(sig_s1, ps1, min_avatar=0.74)
+                    checks_first.append(ok1)
+                if sig_s2 is not None and ps2 is not None:
+                    ok2, _ = self._seat_matches(sig_s2, ps2, min_avatar=0.74)
+                    checks_first.append(ok2)
+                same_first = bool(checks_first) and all(checks_first)
+
+            cnt = (self._pending_table_switch[1] + 1) if same_first else 1
+            self._pending_table_switch = ("__FIRST__", cnt)
+            self._pending_new_sig = (sig_s1, sig_s2)
+            if cnt < 2:
+                self.last_table_transition_pending = True
+                return fallback_tid
+
+            self._pending_table_switch = None
+            self._pending_new_sig = None
+            self.last_table_transition_pending = False
             self._table_signatures["table_1"] = (sig_s1, sig_s2)
             self._table_last_seen["table_1"] = self._table_counter
             self._active_resolved_table_id = "table_1"
-            self._pending_table_switch = None
-            self._pending_new_sig = None
             return "table_1"
 
         best_id: str | None = None
@@ -465,20 +498,20 @@ class VisionPipeline:
         for tid, (saved_s1, saved_s2) in self._table_signatures.items():
             if sig_s1 is not None and sig_s2 is not None:
                 if saved_s1 is not None and saved_s2 is not None:
-                    ok1, sc1 = self._seat_matches(sig_s1, saved_s1, min_avatar=0.80)
-                    ok2, sc2 = self._seat_matches(sig_s2, saved_s2, min_avatar=0.80)
+                    ok1, sc1 = self._seat_matches(sig_s1, saved_s1, min_avatar=0.76)
+                    ok2, sc2 = self._seat_matches(sig_s2, saved_s2, min_avatar=0.76)
                     if ok1 and ok2:
                         avg_sc = (sc1 + sc2) / 2.0
                         if avg_sc > best_score:
                             best_score = avg_sc
                             best_id = tid
                 elif saved_s1 is not None:
-                    ok1, sc1 = self._seat_matches(sig_s1, saved_s1, min_avatar=0.84)
+                    ok1, sc1 = self._seat_matches(sig_s1, saved_s1, min_avatar=0.80)
                     if ok1 and sc1 > best_score:
                         best_score = sc1
                         best_id = tid
                 elif saved_s2 is not None:
-                    ok2, sc2 = self._seat_matches(sig_s2, saved_s2, min_avatar=0.84)
+                    ok2, sc2 = self._seat_matches(sig_s2, saved_s2, min_avatar=0.80)
                     if ok2 and sc2 > best_score:
                         best_score = sc2
                         best_id = tid
@@ -486,7 +519,7 @@ class VisionPipeline:
                 vis_sig = sig_s1 if sig_s1 is not None else sig_s2
                 saved_slot = saved_s1 if sig_s1 is not None else saved_s2
                 if vis_sig is not None and saved_slot is not None:
-                    ok, sc = self._seat_matches(vis_sig, saved_slot, min_avatar=0.84)
+                    ok, sc = self._seat_matches(vis_sig, saved_slot, min_avatar=0.80)
                     if ok and sc > best_score:
                         best_score = sc
                         best_id = tid
@@ -513,6 +546,7 @@ class VisionPipeline:
 
         # Unmatched signature -> 3-frame debounce before allocating/evicting new table
         if not allow_new_table:
+            self.last_table_transition_pending = True
             return fallback_tid
 
         same_pending_new = False
@@ -524,10 +558,10 @@ class VisionPipeline:
             ps1, ps2 = self._pending_new_sig
             checks: list[bool] = []
             if sig_s1 is not None and ps1 is not None:
-                ok1, _ = self._seat_matches(sig_s1, ps1, min_avatar=0.78)
+                ok1, _ = self._seat_matches(sig_s1, ps1, min_avatar=0.74)
                 checks.append(ok1)
             if sig_s2 is not None and ps2 is not None:
-                ok2, _ = self._seat_matches(sig_s2, ps2, min_avatar=0.78)
+                ok2, _ = self._seat_matches(sig_s2, ps2, min_avatar=0.74)
                 checks.append(ok2)
             same_pending_new = bool(checks) and all(checks)
 
@@ -544,13 +578,21 @@ class VisionPipeline:
 
         max_tables = 6
         if len(self._table_signatures) < max_tables:
-            new_id = f"table_{len(self._table_signatures) + 1}"
+            free_ids = [
+                f"table_{i}"
+                for i in range(1, max_tables + 1)
+                if f"table_{i}" not in self._table_signatures
+            ]
+            new_id = free_ids[0]
             self._table_signatures[new_id] = (sig_s1, sig_s2)
             self._table_last_seen[new_id] = self._table_counter
             self._active_resolved_table_id = new_id
             return new_id
         else:
-            lru_id = min(self._table_last_seen.items(), key=lambda item: item[1])[0]
+            lru_id = min(
+                self._table_signatures.keys(),
+                key=lambda tid: self._table_last_seen.get(tid, 0),
+            )
             self.last_evicted_table_id = lru_id
             self._table_signatures[lru_id] = (sig_s1, sig_s2)
             self._table_last_seen[lru_id] = self._table_counter
@@ -645,6 +687,7 @@ class VisionPipeline:
         def _seat_present(sid: int) -> bool:
             s_key = f"seat_{sid}_stack"
             b_key = f"seat_{sid}_bet"
+            d_key = f"seat_{sid}_dealer"
             if s_key not in rois:
                 return True
             if self.digit_ocr.is_all_in_label(rois[s_key]):
@@ -659,6 +702,17 @@ class VisionPipeline:
                 masked_b = self._mask_white_bet_text(rois[b_key])
                 if self.digit_ocr.read_int(masked_b) is not None:
                     return True
+            if d_key in rois and rois[d_key].size > 0 and float(np.mean(rois[d_key])) > self.dealer_threshold:
+                return True
+            s_roi = rois[s_key]
+            if s_roi.size > 0:
+                gray = cv2.cvtColor(s_roi, cv2.COLOR_BGR2GRAY) if s_roi.ndim == 3 else s_roi
+                if float(np.max(gray)) - float(np.min(gray)) >= 28.0:
+                    try:
+                        if self.digit_ocr.read_int(s_roi, strip_colored_bg=False) is not None:
+                            return True
+                    except TypeError:
+                        pass
             return False
 
         # Resolve table_id based on hybrid upper-avatar + nick signature if allowed

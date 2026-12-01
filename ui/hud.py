@@ -590,7 +590,7 @@ class ActionBarOverlay(QWidget):
                     pass
             line2 = " • ".join(line2_parts)
 
-            if action in ("ALL_IN", "BET_30", "MIN_RAISE"):
+            if action in ("ALL_IN", "BET_30", "BET_MED", "MIN_RAISE"):
                 bg_color = QColor(39, 174, 96, 200 if is_plan else 245)
                 border_color = QColor("#2ecc71")
             elif action in ("CHECK", "CALL"):
@@ -926,6 +926,7 @@ class HudOverlay(QWidget):
         self._monitor_idx = monitor_idx
 
         self.table_widgets: dict[str, QLabel] = {}
+        self._card_templates: dict[str, str] = {}
         self.table_header_widgets: dict[str, QWidget] = {}
         self.table_delete_buttons: dict[str, QPushButton] = {}
         self.details_widgets: dict[str, QLabel] = {}
@@ -1623,11 +1624,12 @@ class HudOverlay(QWidget):
         self.adjustSize()
 
     def remove_table_by_user(self, table_id: str) -> None:
-        """Remove a managed table by user action (allowed for any table including the last one)."""
+        """Close a virtual table card or remove a physical scanner table (always preserving >= 1 scanner slot)."""
         if self.editing_table_id == table_id:
             self.cancel_table_calibration()
         self._removed_table_cooldown[table_id] = time.monotonic() + 1.5
-        self.managed_tables.pop(table_id, None)
+        if len(self.managed_tables) > 1:
+            self.managed_tables.pop(table_id, None)
         self.remove_table(table_id)
         self._update_table_delete_buttons_visibility()
         if self.bridge is not None and hasattr(self.bridge, "table_removed_by_user"):
@@ -2147,12 +2149,7 @@ class HudOverlay(QWidget):
             return
         self._removed_table_cooldown.pop(table_id, None)
         self.active_table_id = table_id
-        if table_id not in self.managed_tables:
-            self.managed_tables[table_id] = {
-                "search_region": None,
-                "adjust": (0, 0, 1.0, 1.0),
-            }
-            self._update_table_delete_buttons_visibility()
+        # V20.2: Virtual table_1..table_6 cards stay strictly separated from physical managed_tables slots.
 
         self.last_scan_summaries[table_id] = scan_summary
         self.last_latencies[table_id] = latency_ms
@@ -2183,7 +2180,7 @@ class HudOverlay(QWidget):
 
         # Action badge colors & styling
         if is_plan:
-            if action in ("ALL_IN", "BET_30", "MIN_RAISE"):
+            if action in ("ALL_IN", "BET_30", "BET_MED", "MIN_RAISE"):
                 action_badge_style = "background-color: rgba(39, 174, 96, 0.45); border: 1px dashed #2ecc71;"
             elif action in ("CALL", "CHECK"):
                 action_badge_style = "background-color: rgba(230, 126, 34, 0.45); border: 1px dashed #f39c12;"
@@ -2192,7 +2189,7 @@ class HudOverlay(QWidget):
             else:
                 action_badge_style = "background-color: rgba(74, 85, 104, 0.45); border: 1px dashed #94a3b8;"
         else:
-            if action in ("ALL_IN", "BET_30", "MIN_RAISE"):
+            if action in ("ALL_IN", "BET_30", "BET_MED", "MIN_RAISE"):
                 action_color = "#27ae60"
             elif action in ("CALL", "CHECK"):
                 action_color = "#e67e22"
@@ -2260,7 +2257,7 @@ class HudOverlay(QWidget):
         card_html = f"""
         <div data-action="{action}" style="background-color: rgba(255, 255, 255, 0.06); border-radius: 6px; padding: 8px; margin-top: 2px;">
             <div style="font-size: 10px; color: #94a3b8; margin-bottom: 3px;">
-                <b>{table_id}</b> <span style="color:#22c55e; font-size:9px; font-weight:bold;">● AKTYWNY</span> &bull; <span style="color: #fbbf24;">{self._format_buy_in_str()}</span> &bull; <span style="color: #60a5fa;">{profile_used}</span>
+                <b>{table_id}</b> {{ACTIVE_BADGE}} &bull; <span style="color: #fbbf24;">{self._format_buy_in_str()}</span> &bull; <span style="color: #60a5fa;">{profile_used}</span>
             </div>
             {cards_row_html}
             <table width="100%" cellpadding="0" cellspacing="0" style="margin-bottom: 2px;">
@@ -2386,9 +2383,16 @@ class HudOverlay(QWidget):
             self.tables_layout.addWidget(detail_label)
             self.details_widgets[table_id] = detail_label
 
-        self.table_widgets[table_id].setText(card_html)
+        self._card_templates[table_id] = card_html
+        active_badge_html = '<span style="color:#22c55e; font-size:9px; font-weight:bold;">● AKTYWNY</span>'
+        inactive_badge_html = '<span style="color:#64748b; font-size:9px;">○ W TLE</span>'
         for tid_w, w_lbl in self.table_widgets.items():
-            if tid_w == self.active_table_id:
+            tpl = self._card_templates.get(tid_w)
+            is_active_tbl = (tid_w == self.active_table_id)
+            if tpl is not None:
+                badge = active_badge_html if is_active_tbl else inactive_badge_html
+                w_lbl.setText(tpl.replace("{ACTIVE_BADGE}", badge))
+            if is_active_tbl:
                 w_lbl.setStyleSheet("border: 2px solid #22c55e; border-radius: 6px;")
             else:
                 w_lbl.setStyleSheet(
@@ -2415,6 +2419,7 @@ class HudOverlay(QWidget):
     def remove_table(self, table_id: str) -> None:
         """Remove a stale table widget and details from layout."""
         self.cards_line_by_table.pop(table_id, None)
+        self._card_templates.pop(table_id, None)
         self.hand_summaries.pop(table_id, None)
         self.last_scan_summaries.pop(table_id, None)
         self.last_latencies.pop(table_id, None)

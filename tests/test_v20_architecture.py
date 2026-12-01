@@ -429,3 +429,289 @@ def test_hud_manual_close_releases_virtual_table() -> None:
     assert removed == ["table_2"]
     assert "table_2" not in pipe._table_signatures
     hud.close()
+
+
+def test_manual_close_table_1_keeps_physical_scanner_alive(tmp_path: Path) -> None:
+    """Verify V20.2: manually closing the last table card keeps >= 1 physical scan slot alive and resumes cleanly."""
+    from PySide6.QtWidgets import QApplication
+    from core.contracts import Decision
+    from ui.hud import HudBridge, HudOverlay
+
+    app = QApplication.instance() or QApplication([])
+    bridge = HudBridge()
+    hud = HudOverlay(bridge=bridge)
+
+    hud.on_decision_updated(
+        Decision(table_id="table_1", action="CALL", ev_bb=0.3, confidence=0.9, profile_used="GTO", reason="t1"),
+        1.0,
+        "",
+    )
+    assert "table_1" in hud.table_widgets
+    assert len(hud.managed_tables) == 1
+
+    # Closing the only/last virtual table card MUST NOT wipe out physical scanner slot in managed_tables
+    hud.remove_table_by_user("table_1")
+    app.processEvents()
+    assert "table_1" not in hud.table_widgets
+    assert len(hud.managed_tables) == 1
+    assert "table_1" in hud.managed_tables
+
+    # Processing loop continues scanning physical table_1 and cleanly accepts the next game
+    frame_q: queue.Queue = queue.Queue()
+    stop_ev = threading.Event()
+    trackers: dict = {}
+
+    st_active = TableState(
+        table_id="table_1",
+        timestamp_ms=3000,
+        prize_pool=4.0,
+        small_blind=10,
+        big_blind=20,
+        pot=30,
+        hero_cards=["As", "Kd"],
+        board_cards=[],
+        street="PREFLOP",
+        is_hero_turn=False,
+        available_actions=[],
+        players={
+            0: PlayerState(0, 300, 0, True),
+            1: PlayerState(1, 300, 10, False),
+            2: PlayerState(2, 280, 20, False),
+        },
+        is_valid=True,
+    )
+    mock_pipeline = MagicMock()
+    mock_pipeline.anchor_template = None
+    mock_pipeline._last_canonical_table = None
+    mock_pipeline.last_table_transition_pending = False
+    mock_pipeline.last_evicted_table_id = None
+    mock_pipeline.last_detected_buy_in = {"table_1": 2.0}
+    mock_pipeline.process_frame.return_value = st_active
+
+    mock_validator = MagicMock()
+    mock_validator.validate.return_value = (True, [])
+
+    t = threading.Thread(
+        target=processing_loop,
+        args=(frame_q, mock_pipeline, mock_validator, trackers, None, None, None, None, None, bridge, stop_ev),
+        kwargs={"headless": True, "is_live": False},
+        daemon=True,
+    )
+    t.start()
+    frame_q.put(np.zeros((100, 100, 3), dtype=np.uint8))
+    time.sleep(0.20)
+    assert "table_1" in trackers
+
+    bridge.table_removed_by_user.emit("table_1")
+    time.sleep(0.05)
+    assert "table_1" not in trackers
+
+    # Next frame arrives on same physical slot -> cleanly recreated
+    frame_q.put(np.zeros((100, 100, 3), dtype=np.uint8))
+    time.sleep(0.20)
+    assert "table_1" in trackers
+
+    stop_ev.set()
+    frame_q.put(None)
+    t.join(timeout=2.0)
+    hud.close()
+
+
+def test_action_bar_isolated_from_virtual_table_removal() -> None:
+    """Verify V20.2: closing virtual table_1 does NOT wipe physical __slot_1__ overlays."""
+    from PySide6.QtWidgets import QApplication
+    from core.contracts import Decision
+    from ui.hud import HudBridge, HudOverlay
+
+    app = QApplication.instance() or QApplication([])
+    bridge = HudBridge()
+    hud = HudOverlay(bridge=bridge)
+
+    hud.on_decision_updated(
+        Decision(table_id="table_1", action="BET_MED", ev_bb=1.2, confidence=0.9, profile_used="GTO", reason="iso"),
+        1.0,
+        "",
+    )
+    hud._action_bar_overlay.on_action_bar_updated(
+        {"table_id": "__slot_1__", "actions_rect": (100, 100, 300, 60), "action": "BET_MED", "ev_bb": 1.2}
+    )
+    hud._debug_overlay.on_debug_overlay_updated(
+        {"table_id": "__slot_1__", "table_rect": (50, 50, 600, 400)}
+    )
+
+    hud.remove_table_by_user("table_1")
+    app.processEvents()
+
+    assert "table_1" not in hud.table_widgets
+    assert "__slot_1__" in hud._action_bar_overlay._action_data
+    assert "__slot_1__" in hud._debug_overlay._tables
+    assert len(hud.managed_tables) == 1
+    hud.close()
+
+
+def test_async_rapidocr_nonblocking_in_main_loop() -> None:
+    """Verify V20.2: async_ocr=True never blocks resolve_player_identity and delivers nick once ready."""
+    def slow_ocr(_crop: np.ndarray):
+        time.sleep(0.25)
+        return ([([[0, 0], [60, 0], [60, 16], [0, 16]], "QuickHero", 0.99)], 0.01)
+
+    resolver = SeatAvatarIdentityResolver(ocr_engine=slow_ocr, async_ocr=True)
+    try:
+        img = np.full((997, 1757, 3), 25, dtype=np.uint8)
+        cv2.circle(img, (int(0.32 * 1757), int(0.17 * 997)), 20, (220, 140, 40), -1)
+        cv2.putText(img, "QuickHero", (int(0.27 * 1757), int(0.25 * 997)), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
+
+        t0 = time.perf_counter()
+        pk1, _av1, name1 = resolver.resolve_player_identity("tourney_async", 1, img)
+        elapsed = time.perf_counter() - t0
+        assert elapsed < 0.08
+        assert pk1 == "tourney_async:S1"
+        assert not name1
+
+        # Wait for background OCR worker to finish
+        deadline = time.monotonic() + 1.5
+        pk2, name2 = pk1, name1
+        while time.monotonic() < deadline:
+            pk2, _av2, name2 = resolver.resolve_player_identity("tourney_async", 1, img)
+            if pk2 == "nick:quickhero":
+                break
+            time.sleep(0.03)
+
+        assert pk2 == "nick:quickhero"
+        assert name2 == "QuickHero"
+    finally:
+        resolver.close()
+
+
+def test_hud_active_badge_only_on_current_table() -> None:
+    """Verify V20.2: only active_table_id shows ● AKTYWNY while inactive cards show ○ W TLE, and BET_MED is green."""
+    from PySide6.QtWidgets import QApplication
+    from core.contracts import Decision
+    from ui.hud import HudBridge, HudOverlay
+
+    app = QApplication.instance() or QApplication([])
+    bridge = HudBridge()
+    hud = HudOverlay(bridge=bridge)
+
+    hud.on_decision_updated(
+        Decision(table_id="table_1", action="BET_MED", ev_bb=0.8, confidence=0.9, profile_used="GTO", reason="t1"),
+        1.0,
+        "",
+    )
+    assert "● AKTYWNY" in hud.table_widgets["table_1"].text()
+    assert "#27ae60" in hud.table_widgets["table_1"].text()
+
+    hud.on_decision_updated(
+        Decision(table_id="table_2", action="CALL", ev_bb=0.2, confidence=0.85, profile_used="GTO", reason="t2"),
+        1.0,
+        "",
+    )
+    app.processEvents()
+
+    assert "● AKTYWNY" in hud.table_widgets["table_2"].text()
+    assert "○ W TLE" not in hud.table_widgets["table_2"].text()
+    assert "○ W TLE" in hud.table_widgets["table_1"].text()
+    assert "● AKTYWNY" not in hud.table_widgets["table_1"].text()
+
+    # Switching focus back to table_1 swaps badges cleanly without rebuilding widgets
+    hud.on_decision_updated(
+        Decision(table_id="table_1", action="FOLD", ev_bb=0.0, confidence=0.95, profile_used="GTO", reason="t1b"),
+        1.0,
+        "",
+    )
+    app.processEvents()
+
+    assert "● AKTYWNY" in hud.table_widgets["table_1"].text()
+    assert "○ W TLE" in hud.table_widgets["table_2"].text()
+    assert "● AKTYWNY" not in hud.table_widgets["table_2"].text()
+
+    hud._action_bar_overlay.on_action_bar_updated(
+        {"table_id": "__slot_1__", "actions_rect": (100, 100, 300, 60), "action": "BET_MED", "ev_bb": 0.5}
+    )
+    assert hud._action_bar_overlay._action_data["__slot_1__"]["action"] == "BET_MED"
+    hud.close()
+
+
+def test_stale_virtual_table_auto_cleanup(tmp_path: Path) -> None:
+    """Verify V20.2: idle virtual table > stale_table_timeout_sec is auto-GC'd from loop, validator, pipeline & HUD."""
+    from PySide6.QtWidgets import QApplication
+    from ui.hud import HudBridge
+
+    app = QApplication.instance() or QApplication([])
+    frame_q: queue.Queue = queue.Queue()
+    stop_ev = threading.Event()
+    trackers: dict = {}
+    removed_hud: list[str] = []
+
+    bridge = HudBridge()
+    bridge.table_removed.connect(lambda tid: removed_hud.append(tid))
+
+    def _make_state(tid: str, ts: int) -> TableState:
+        return TableState(
+            table_id=tid,
+            timestamp_ms=ts,
+            prize_pool=4.0,
+            small_blind=10,
+            big_blind=20,
+            pot=30,
+            hero_cards=["As", "Kd"],
+            board_cards=[],
+            street="PREFLOP",
+            is_hero_turn=False,
+            available_actions=[],
+            players={
+                0: PlayerState(0, 300, 0, True),
+                1: PlayerState(1, 300, 10, False),
+                2: PlayerState(2, 280, 20, False),
+            },
+            is_valid=True,
+        )
+
+    current_tid = {"val": "table_1"}
+    ts_counter = {"val": 1000}
+
+    def _proc_frame(img, table_id="table_1", **kwargs):
+        ts_counter["val"] += 100
+        return _make_state(current_tid["val"], ts_counter["val"])
+
+    mock_pipeline = MagicMock()
+    mock_pipeline.anchor_template = None
+    mock_pipeline._last_canonical_table = None
+    mock_pipeline.last_table_transition_pending = False
+    mock_pipeline.last_evicted_table_id = None
+    mock_pipeline.last_detected_buy_in = {"table_1": 2.0, "table_2": 2.0}
+    mock_pipeline.process_frame.side_effect = _proc_frame
+
+    mock_validator = MagicMock()
+    mock_validator.validate.return_value = (True, [])
+
+    t = threading.Thread(
+        target=processing_loop,
+        args=(frame_q, mock_pipeline, mock_validator, trackers, None, None, None, None, None, bridge, stop_ev),
+        kwargs={"headless": True, "is_live": False, "stale_table_timeout_sec": 0.08},
+        daemon=True,
+    )
+    t.start()
+
+    # Register table_1
+    frame_q.put(np.zeros((100, 100, 3), dtype=np.uint8))
+    time.sleep(0.05)
+    assert "table_1" in trackers
+
+    # Switch to table_2 and let table_1 age beyond 0.08s
+    current_tid["val"] = "table_2"
+    for _ in range(5):
+        frame_q.put(np.zeros((100, 100, 3), dtype=np.uint8))
+        time.sleep(0.03)
+
+    stop_ev.set()
+    frame_q.put(None)
+    t.join(timeout=2.0)
+    app.processEvents()
+
+    assert "table_1" not in trackers
+    assert "table_2" in trackers
+    mock_pipeline.remove_table_signature.assert_any_call("table_1")
+    mock_validator.reset_table.assert_any_call("table_1")
+    assert "table_1" in removed_hud
+

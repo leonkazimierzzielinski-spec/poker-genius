@@ -350,6 +350,9 @@ def capture_loop(
             time.sleep(sleep_time)
 
 
+STALE_TABLE_TIMEOUT_SEC: float = 180.0
+
+
 def processing_loop(
     frame_queue: queue.Queue,
     pipeline: Any,
@@ -369,8 +372,12 @@ def processing_loop(
     hand_recorder: Any = None,
     session_db: Any = None,
     identity_resolver: Any = None,
+    stale_table_timeout_sec: float | None = None,
 ) -> None:
     """Thread 2: Processes frames, evaluates decisions, logs sessions, and updates HUD."""
+    eff_stale_timeout = (
+        STALE_TABLE_TIMEOUT_SEC if stale_table_timeout_sec is None else float(stale_table_timeout_sec)
+    )
     if identity_resolver is None and SeatAvatarIdentityResolver is not None:
         identity_resolver = SeatAvatarIdentityResolver()
     managed_tables: dict[str, dict[str, Any]] = {
@@ -394,6 +401,12 @@ def processing_loop(
     seat_player_keys: dict[str, dict[int, tuple[str, str | None]]] = {}
     last_hero_stacks: dict[str, int] = {}
     hero_zero_confirm: dict[str, int] = {}
+    transition_pending_streak: int = 0
+    last_gc_check_sec: float = 0.0
+    last_proc_err_log_sec: float = 0.0
+    last_valid_decisions: dict[str, tuple[float, Decision, str]] = {}
+    last_decision_hero_cards: dict[str, list[str]] = {}
+    table_last_seen: dict[str, float] = {}
 
     def _ensure_tournament_started(tid: str, st: Any) -> str:
         if tid not in tournament_uids:
@@ -438,7 +451,54 @@ def processing_loop(
                 )
             except Exception:
                 pass
-        if st is not None and hud_bridge is not None and hasattr(hud_bridge, "table_removed"):
+
+    def _cleanup_virtual_table(
+        tid: str,
+        finalize_db: bool = True,
+        emit_hud_remove: bool = False,
+        end_chips: int | None = None,
+        state_obj: Any = None,
+    ) -> None:
+        """Deterministically clean up all per-game state for a virtual table without touching physical scan slots."""
+        if hand_recorder is not None and tid in trackers:
+            try:
+                trackers[tid].current_hand["_game_finalized"] = True
+                hand_recorder.record_hand(trackers[tid].get_hand_summary())
+                pp = getattr(state_obj, "prize_pool", None) if state_obj is not None else None
+                hand_recorder.finalize_game(tid, prize_pool=pp)
+            except Exception:
+                pass
+        if finalize_db:
+            chips_arg = end_chips if end_chips is not None else last_hero_stacks.get(tid)
+            _finalize_session_tournament(tid, chips_arg, state_obj)
+        else:
+            tournament_uids.pop(tid, None)
+        if hasattr(pipeline, "remove_table_signature"):
+            try:
+                pipeline.remove_table_signature(tid)
+            except Exception:
+                pass
+        if validator is not None and hasattr(validator, "reset_table"):
+            try:
+                validator.reset_table(tid)
+            except Exception:
+                pass
+        trackers.pop(tid, None)
+        decision_locks.pop(tid, None)
+        last_active_decisions.pop(tid, None)
+        last_valid_decisions.pop(tid, None)
+        last_spots.pop(tid, None)
+        last_decision_hero_cards.pop(tid, None)
+        tournament_end_confirm.pop(tid, None)
+        finalized_tournament_tables.discard(tid)
+        decision_snap_counts.pop(tid, None)
+        last_known_stacks.pop(tid, None)
+        last_hero_stacks.pop(tid, None)
+        hero_zero_confirm.pop(tid, None)
+        auto_buy_in_state.pop(tid, None)
+        table_last_seen.pop(tid, None)
+        seat_player_keys.pop(tid, None)
+        if emit_hud_remove and hud_bridge is not None and hasattr(hud_bridge, "table_removed"):
             try:
                 hud_bridge.table_removed.emit(tid)
             except Exception:
@@ -476,30 +536,12 @@ def processing_loop(
         }
 
     def _on_table_removed_by_user(tid: str) -> None:
-        managed_tables.pop(tid, None)
-        _finalize_session_tournament(tid, last_hero_stacks.get(tid))
-        if hasattr(pipeline, "remove_table_signature"):
-            try:
-                pipeline.remove_table_signature(tid)
-            except Exception:
-                pass
-        if validator is not None:
-            validator.reset_table(tid)
-        if hand_recorder is not None and tid in trackers:
-            try:
-                hand_recorder.record_hand(trackers[tid].get_hand_summary())
-                hand_recorder.finalize_game(tid)
-            except Exception:
-                pass
-        trackers.pop(tid, None)
-        decision_locks.pop(tid, None)
-        last_active_decisions.pop(tid, None)
-        last_spots.pop(tid, None)
-        tournament_end_confirm.pop(tid, None)
-        finalized_tournament_tables.discard(tid)
-        decision_snap_counts.pop(tid, None)
-        last_known_stacks.pop(tid, None)
-        auto_buy_in_state.pop(tid, None)
+        # Never remove the last physical scan slot in single-window mode
+        if len(managed_tables) > 1 and tid in managed_tables and managed_tables[tid].get("search_region") is not None:
+            managed_tables.pop(tid, None)
+        elif len(managed_tables) > 1 and tid in managed_tables:
+            managed_tables.pop(tid, None)
+        _cleanup_virtual_table(tid, finalize_db=True, emit_hud_remove=False)
 
     def _on_table_adjust_5arg(tid: str, dx: int, dy: int, sx: float, sy: float) -> None:
         if tid in managed_tables:
@@ -554,9 +596,6 @@ def processing_loop(
             playback.request_seek(pos)
 
     last_scaled_disp: Any = None
-    last_valid_decisions: dict[str, tuple[float, Decision, str]] = {}
-    last_decision_hero_cards: dict[str, list[str]] = {}
-    table_last_seen: dict[str, float] = {}
 
     try:
         while not stop_event.is_set():
@@ -746,7 +785,7 @@ def processing_loop(
                             pass
                     if hud_bridge is not None and hasattr(hud_bridge, "debug_overlay_updated"):
                         try:
-                            hud_bridge.debug_overlay_updated.emit({"table_id": "table_1", "table_rect": None, "rois": []})
+                            hud_bridge.debug_overlay_updated.emit({"table_id": "__slot_1__", "table_rect": None, "rois": []})
                         except Exception:
                             pass
                 continue
@@ -754,6 +793,7 @@ def processing_loop(
             for table_id, orig_table_rect, has_anchor, adj, anchor_source in table_jobs:
                 ui_slot_id = table_id
                 is_single_window_mode = (len(table_jobs) == 1 and table_id == "table_1")
+                overlay_slot_id = "__slot_1__" if is_single_window_mode else ui_slot_id
                 table_rect = orig_table_rect
                 if table_rect is not None:
                     if len(adj) == 4:
@@ -779,30 +819,23 @@ def processing_loop(
                         allow_table_resolution=is_single_window_mode,
                         has_anchor=has_anchor,
                     )
-                except Exception:
+                except Exception as exc:
+                    if (now_sec - last_proc_err_log_sec) >= 5.0:
+                        last_proc_err_log_sec = now_sec
+                        print(f"[WARN] process_frame error: {exc}", file=sys.stderr)
                     continue
 
                 resolved_tid = getattr(state, "table_id", table_id)
 
                 if getattr(pipeline, "last_table_transition_pending", False) is True:
-                    trans_dec = Decision(
-                        table_id=ui_slot_id if is_single_window_mode else resolved_tid,
-                        action="WAIT",
-                        ev_bb=None,
-                        confidence=1.0,
-                        profile_used="STANDARD_EXPLOIT",
-                        reason="Przełączanie stołu...",
-                    )
-                    if hud_bridge is not None and hasattr(hud_bridge, "decision_updated"):
-                        try:
-                            hud_bridge.decision_updated.emit(trans_dec, 0.0, "Przełączanie stołu...")
-                        except Exception:
-                            pass
+                    transition_pending_streak += 1
+                    if transition_pending_streak == 1:
+                        continue
                     if hud_bridge is not None and hasattr(hud_bridge, "action_bar_updated"):
                         try:
                             hud_bridge.action_bar_updated.emit(
                                 {
-                                    "table_id": ui_slot_id,
+                                    "table_id": overlay_slot_id,
                                     "actions_rect": (0, 0, 0, 0),
                                     "action": "WAIT",
                                     "amount_chips": None,
@@ -814,16 +847,9 @@ def processing_loop(
                         except Exception:
                             pass
                     continue
+                transition_pending_streak = 0
 
-                # Track opponent signature to monitor visual changes (non-destructive)
                 canonical_img = getattr(pipeline, "_last_canonical_table", None)
-                if canonical_img is not None and hasattr(pipeline, "compute_opponents_signature"):
-                    try:
-                        opp_sig = pipeline.compute_opponents_signature(canonical_img)
-                        if opp_sig is not None and table_id in managed_tables:
-                            managed_tables[table_id]["last_opponents_sig"] = opp_sig
-                    except Exception:
-                        pass
 
                 # Reset validator history if this table ID was just LRU evicted by pipeline
                 if getattr(pipeline, "last_evicted_table_id", None) == resolved_tid:
@@ -840,10 +866,25 @@ def processing_loop(
                     trackers.pop(resolved_tid, None)
                     decision_locks.pop(resolved_tid, None)
                     last_active_decisions.pop(resolved_tid, None)
+                    last_valid_decisions.pop(resolved_tid, None)
                     last_spots.pop(resolved_tid, None)
+                    last_decision_hero_cards.pop(resolved_tid, None)
                     tournament_end_confirm.pop(resolved_tid, None)
                     finalized_tournament_tables.discard(resolved_tid)
                     decision_snap_counts.pop(resolved_tid, None)
+                    last_known_stacks.pop(resolved_tid, None)
+                    last_hero_stacks.pop(resolved_tid, None)
+                    hero_zero_confirm.pop(resolved_tid, None)
+                    auto_buy_in_state.pop(resolved_tid, None)
+
+                # Update virtual table last-seen timestamp and run auto-GC for stale tables
+                table_last_seen[resolved_tid] = now_sec
+                gc_interval = min(5.0, max(0.01, eff_stale_timeout * 0.5))
+                if (now_sec - last_gc_check_sec) >= gc_interval:
+                    last_gc_check_sec = now_sec
+                    for stale_tid, last_ts in list(table_last_seen.items()):
+                        if stale_tid != resolved_tid and (now_sec - last_ts) > eff_stale_timeout:
+                            _cleanup_virtual_table(stale_tid, finalize_db=True, emit_hud_remove=True)
 
                 # Unlock and reset when a new game starts after previous was finalized
                 if resolved_tid in finalized_tournament_tables and getattr(state, "is_valid", True):
@@ -1107,47 +1148,48 @@ def processing_loop(
                     cur_pot_v = int(getattr(state, "pot", 0) or 0)
                     cur_hero_stk = getattr(getattr(state, "players", {}).get(0), "stack", None)
                     # Fast 1-frame WIN detection (hero >= 880 & pot == 0) or 2-frame LOSS detection (hero == 0 & pot == 0)
+                    game_ended_chips: int | None = None
                     if is_valid and cur_hero_stk is not None and cur_hero_stk >= 880 and cur_pot_v == 0 and resolved_tid not in finalized_tournament_tables:
-                        finalized_tournament_tables.add(resolved_tid)
-                        trackers[resolved_tid].current_hand["_game_finalized"] = True
-                        _finalize_session_tournament(resolved_tid, int(cur_hero_stk), state)
-                        if hand_recorder is not None:
-                            try:
-                                hand_recorder.record_hand(trackers[resolved_tid].get_hand_summary())
-                                hand_recorder.finalize_game(resolved_tid, prize_pool=getattr(state, "prize_pool", None))
-                            except Exception:
-                                pass
+                        game_ended_chips = int(cur_hero_stk)
                     elif is_valid and cur_hero_stk == 0 and cur_pot_v == 0:
                         hero_zero_confirm[resolved_tid] = hero_zero_confirm.get(resolved_tid, 0) + 1
                         if hero_zero_confirm[resolved_tid] >= 2 and resolved_tid not in finalized_tournament_tables:
-                            finalized_tournament_tables.add(resolved_tid)
-                            trackers[resolved_tid].current_hand["_game_finalized"] = True
-                            _finalize_session_tournament(resolved_tid, 0, state)
-                            if hand_recorder is not None:
-                                try:
-                                    hand_recorder.record_hand(trackers[resolved_tid].get_hand_summary())
-                                    hand_recorder.finalize_game(resolved_tid, prize_pool=getattr(state, "prize_pool", None))
-                                except Exception:
-                                    pass
+                            game_ended_chips = 0
                     elif is_valid and has_tr:
                         hero_zero_confirm[resolved_tid] = 0
                         tournament_end_confirm[resolved_tid] = tournament_end_confirm.get(resolved_tid, 0) + 1
-                        if (
-                            tournament_end_confirm[resolved_tid] >= 3
-                            and resolved_tid not in finalized_tournament_tables
-                        ):
-                            finalized_tournament_tables.add(resolved_tid)
-                            trackers[resolved_tid].current_hand["_game_finalized"] = True
-                            _finalize_session_tournament(resolved_tid, cur_hero_stk if cur_hero_stk is not None else last_hero_stacks.get(resolved_tid), state)
-                            if hand_recorder is not None:
-                                try:
-                                    hand_recorder.record_hand(trackers[resolved_tid].get_hand_summary())
-                                    hand_recorder.finalize_game(resolved_tid, prize_pool=getattr(state, "prize_pool", None))
-                                except Exception:
-                                    pass
+                        if tournament_end_confirm[resolved_tid] >= 3 and resolved_tid not in finalized_tournament_tables:
+                            game_ended_chips = (
+                                int(cur_hero_stk) if cur_hero_stk is not None else last_hero_stacks.get(resolved_tid)
+                            )
                     else:
                         hero_zero_confirm[resolved_tid] = 0
                         tournament_end_confirm[resolved_tid] = 0
+
+                    if game_ended_chips is not None:
+                        _cleanup_virtual_table(
+                            resolved_tid,
+                            finalize_db=True,
+                            emit_hud_remove=True,
+                            end_chips=game_ended_chips,
+                            state_obj=state,
+                        )
+                        if hud_bridge is not None and hasattr(hud_bridge, "action_bar_updated"):
+                            try:
+                                hud_bridge.action_bar_updated.emit(
+                                    {
+                                        "table_id": overlay_slot_id,
+                                        "actions_rect": (0, 0, 0, 0),
+                                        "action": "WAIT",
+                                        "amount_chips": None,
+                                        "sizing_bb": None,
+                                        "ev_bb": None,
+                                        "is_plan": False,
+                                    }
+                                )
+                            except Exception:
+                                pass
+                        continue
 
                 if logger is not None and hasattr(logger, "log_state"):
                     logger.log_state(state, events)
@@ -1546,7 +1588,7 @@ def processing_loop(
                     ah = int(round(acts_rel[3] * eff_table_rect[3]))
 
                     action_bar_payload = {
-                        "table_id": ui_slot_id,
+                        "table_id": overlay_slot_id,
                         "actions_rect": (ax, ay, aw, ah),
                         "action": act_str_chips,
                         "amount_chips": amount_chips,
@@ -1674,7 +1716,7 @@ def processing_loop(
                         })
 
                     debug_payload = {
-                        "table_id": resolved_tid,
+                        "table_id": overlay_slot_id,
                         "table_rect": eff_rect,
                         "anchor_source": anchor_source,
                         "rois": rois_list,
@@ -1694,6 +1736,11 @@ def processing_loop(
     finally:
         for tid_rem in list(tournament_uids.keys()):
             _finalize_session_tournament(tid_rem, last_hero_stacks.get(tid_rem))
+        if identity_resolver is not None and hasattr(identity_resolver, "close"):
+            try:
+                identity_resolver.close()
+            except Exception:
+                pass
         if session_db is not None and hasattr(session_db, "close"):
             try:
                 session_db.close()

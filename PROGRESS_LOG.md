@@ -1,5 +1,34 @@
 # Poker Genius — Dziennik Postępu Prac (Progress Log)
 
+## V20.2 — Pancerna Stabilność, Izolacja Fizycznego Slotu i Asynchroniczny OCR (`feature/v20-architecture-and-strategy`, 2026-12-01)
+
+### 1. Wdrożone zmiany (5 Modułów)
+1. **Moduł 1 — Twarda separacja slotu fizycznego, deterministyczny cleanup i auto-GC ([main.py](file:///c:/Users/leonk/Desktop/porjekty/poker%20genius/main.py)):**
+   - Oddzielono klucz nakładek ekranowych (`overlay_slot_id = "__slot_1__"` w trybie 1 okna) w `ActionBarOverlay` i `DebugRoiOverlay` od wirtualnych gier `table_1..table_6`, dzięki czemu ręczne zamknięcie karty `×` lub GC nie usuwa aktywnych podpowiedzi ekranowych.
+   - Zabezpieczono `_on_table_removed_by_user()` przed usunięciem ostatniego slotu skanera w `managed_tables`.
+   - Wydzielono wspólny helper `_cleanup_virtual_table()` wywoływany przy ręcznym zamknięciu, końcu turnieju (`WIN`/`LOSS`/`finally`), eksmisji LRU oraz automatycznym GC nieaktywnych stołów (`STALE_TABLE_TIMEOUT_SEC = 180.0`, nadpisywalny w testach przez `stale_table_timeout_sec`).
+   - Usunięto martwe wywołanie `compute_opponents_signature`, dodano `transition_pending_streak` (pojedyncza klatka przejścia nie zeruje `ActionBarOverlay`), oraz logowanie wyjątków `process_frame` z limitem 1x/5 s na `stderr`.
+2. **Moduł 2 — Pancerna maszyna stanów `resolve_table_id()` i tolerancja przesunięć ([vision/pipeline.py](file:///c:/Users/leonk/Desktop/porjekty/poker%20genius/vision/pipeline.py)):**
+   - Dodano 2-klatkowe potwierdzenie rejestracji pierwszego stołu (`"__FIRST__"`) oraz twardy gating `allow_new_table=False` nawet przy pustym `_table_signatures`.
+   - Rozszerzono tolerancję `_avatar_similarity()` z `±2 px` do `±3 px` oraz progów `_seat_matches()` do `0.76` (2 fotele), `0.80` (1 fotel) i `0.74` (debounce nowego stołu).
+   - Zmieniono przydzielanie nowych ID stołów na bezkolizyjny wybór pierwszego wolnego ID z `table_1..table_6` (usuwa kolizję po zamknięciu `table_1` gdy istnieje `table_2`).
+   - Rozszerzono `_seat_present()` o wykrywanie przycisku `dealer` i przygaszonych stosów po spasowaniu (`Fold`).
+3. **Moduł 3 — 100% asynchroniczny `RapidOCR` w tle ([state/player_identity.py](file:///c:/Users/leonk/Desktop/porjekty/poker%20genius/state/player_identity.py), [main.py](file:///c:/Users/leonk/Desktop/porjekty/poker%20genius/main.py)):**
+   - W `SeatAvatarIdentityResolver` dodano `ThreadPoolExecutor(max_workers=1)`, blokadę `threading.Lock()`, kolejkę `_pending_keys` i `close()` wywoływany w `finally` pętli `processing_loop()`. `resolve_player_identity()` nigdy nie blokuje pętli wizji — natychmiast zwraca klucz tymczasowy/awatarowy, a nick `nick:<alnum>` podmienia się płynnie po zakończeniu OCR w tle (`async_ocr=False` zachowany dla synchronicznych mocków testowych).
+4. **Moduł 4 — Dynamiczne statusy HUD (`● AKTYWNY` / `○ W TLE`), ochrona `managed_tables` i kolory `BET_MED` ([ui/hud.py](file:///c:/Users/leonk/Desktop/porjekty/poker%20genius/ui/hud.py)):**
+   - Wyeliminowano dopisywanie wirtualnych ID do `managed_tables` w `on_decision_updated()`, a `remove_table_by_user()` chroni ostatni fizyczny slot skanera przed usunięciem.
+   - Zastąpiono statyczny napis `● AKTYWNY` dynamicznym szablonem `{ACTIVE_BADGE}` aktualizowanym dla wszystkich kart w `table_widgets` (`● AKTYWNY` dla bieżącego stołu vs `○ W TLE` dla pozostałych).
+   - Ujednolicono zielony kolor akcji `BET_MED` obok `ALL_IN`, `BET_30` i `MIN_RAISE`.
+
+### 2. Testy i weryfikacja
+- Dodano 8 nowych testów regresyjnych (Moduł 5) w [tests/test_vision.py](file:///c:/Users/leonk/Desktop/porjekty/poker%20genius/tests/test_vision.py) i [tests/test_v20_architecture.py](file:///c:/Users/leonk/Desktop/porjekty/poker%20genius/tests/test_v20_architecture.py): `test_manual_close_table_1_keeps_physical_scanner_alive`, `test_action_bar_isolated_from_virtual_table_removal`, `test_resolve_table_id_blocks_first_table_when_allow_new_table_false`, `test_resolve_table_id_no_id_collision_after_closing_table_1`, `test_avatar_similarity_handles_3px_shift`, `test_async_rapidocr_nonblocking_in_main_loop`, `test_hud_active_badge_only_on_current_table`, `test_stale_virtual_table_auto_cleanup`.
+- Zaktualizowano istniejące testy przełączania stołów i usuwania kart w [tests/test_vision.py](file:///c:/Users/leonk/Desktop/porjekty/poker%20genius/tests/test_vision.py) i [tests/test_ui_and_main.py](file:///c:/Users/leonk/Desktop/porjekty/poker%20genius/tests/test_ui_and_main.py).
+- Pełny wynik `python -m pytest -v tests/`: **203 passed in 8.51s (100% sukcesu)**.
+- `python tools/verify_postflop_v17.py`: wszystkie 4 klatki testowe przeszły poprawnie (`0.2–53.4 ms`).
+- `python tools/session_stats.py --clean`: `Cleaned 0 ghost tournament(s).`
+
+---
+
 ## V20.1 — Nicki RapidOCR (`3b`), Widok Wszystkich Stołów w HUD z `×`, Czyste cEV/Turnieje SQLite i Diagnostyka `INVALID` (`feature/v20-architecture-and-strategy`, 2026-11-29)
 
 ### 1. Wdrożone zmiany
