@@ -1,5 +1,25 @@
 # Poker Genius — Dziennik Postępu Prac (Progress Log)
 
+## V20.3 — Poprawka Współrzędnych Nicków (`RapidOCR`), Eliminacja Duchów w HUD (`ICON` / `Pot == 0`) i Stabilne Podpowiedzi (`feature/v20-architecture-and-strategy`, 2026-12-02)
+
+### 1. Wdrożone zmiany (Moduły 1–3)
+1. **Moduł 1 — Poprawione współrzędne nicków, upscaling pod `RapidOCR` i retry ([state/player_identity.py](file:///c:/Users/leonk/Desktop/porjekty/poker%20genius/state/player_identity.py), [vision/pipeline.py](file:///c:/Users/leonk/Desktop/porjekty/poker%20genius/vision/pipeline.py)):**
+   - Przesunięto pas nicka na realny obszar pod awatarem tuż nad stackiem (`y = 0.248..0.280`, `x1 = 0.260..0.382`, `x2 = 0.618..0.740`) w `_extract_clean_nick_crop()` oraz `_extract_seat_signature()`.
+   - W `_extract_clean_nick_crop()` złagodzono próg jasności `p98 >= 135.0`, dodano 2× upscaling (`cv2.INTER_CUBIC`) i `10 px` ciemnej ramki `(26, 26, 26)` pod detektor DBNet `RapidOCR`.
+   - Dodano mechanizm retry (maks. **3 próby** w odstępie `>= 3.0 s` w `_retry_state`) zamiast trwałego zamrożenia `None` po pierwszej nieudanej próbie oraz złagodzono `_parse_ocr_nick()` do min. 2 znaków alfanumerycznych po obcięciu wielokropka `...`.
+2. **Moduł 2 — Eliminacja duchów w HUD i ochrona `RIM_HOLD` ([vision/pipeline.py](file:///c:/Users/leonk/Desktop/porjekty/poker%20genius/vision/pipeline.py), [main.py](file:///c:/Users/leonk/Desktop/porjekty/poker%20genius/main.py)):**
+   - W `VisionPipeline.process_frame()` ewaluacja kart Hero i puli (`pot`) poprzedza `resolve_table_id()`, dzięki czemu pusta animacja startowa (`300/300/300`, `Pot == 0`, brak kart Hero) otrzymuje `allow_new_table=False` i nigdy nie alokuje duplikatu stołu.
+   - W `main.py` ograniczono `allow_table_resolution` wyłącznie do `anchor_source in ("RIM", "RIM_HOLD")` oraz nadano `RIM_HOLD` wyższy priorytet niż fallbackowi `ICON`.
+   - Dodano bramkę `verified_hud_tables`: w trybie na żywo karty i podsumowania w HUD emitowane są wyłącznie dla stołów, które przynajmniej raz przeszły pełną walidację (`is_valid == True`), a niezweryfikowane klatki `WAIT` nie nadpisują `ActionBarOverlay` (wydłużono też anti-flicker hold do `0.5 s`).
+
+### 2. Testy i weryfikacja
+- Dodano 4 nowe testy regresyjne w [tests/test_v20_architecture.py](file:///c:/Users/leonk/Desktop/porjekty/poker%20genius/tests/test_v20_architecture.py) i [tests/test_vision.py](file:///c:/Users/leonk/Desktop/porjekty/poker%20genius/tests/test_vision.py): `test_nick_crop_uses_corrected_y_band_and_2x_upscale_with_padding`, `test_nick_ocr_retries_up_to_3_times_after_transient_none`, `test_unverified_invalid_icon_frame_never_creates_hud_table_card`, `test_pipeline_does_not_allocate_table_on_zero_pot_loading_animation`.
+- Zaktualizowano współrzędne syntetycznych napisów i asercje bramkowania dla 4 istniejących testów w [tests/test_v20_architecture.py](file:///c:/Users/leonk/Desktop/porjekty/poker%20genius/tests/test_v20_architecture.py), [tests/test_vision.py](file:///c:/Users/leonk/Desktop/porjekty/poker%20genius/tests/test_vision.py) oraz [tests/test_ui_and_main.py](file:///c:/Users/leonk/Desktop/porjekty/poker%20genius/tests/test_ui_and_main.py).
+- Pełny wynik `python -m pytest -v tests/`: **207 passed in 7.76s** (`100%` sukcesu).
+- `python tools/verify_postflop_v17.py`: wszystkie 4 klatki testowe przeszły poprawnie (`0.2–26.8 ms`).
+
+---
+
 ## V20.2 — Pancerna Stabilność, Izolacja Fizycznego Slotu i Asynchroniczny OCR (`feature/v20-architecture-and-strategy`, 2026-12-01)
 
 ### 1. Wdrożone zmiany (5 Modułów)

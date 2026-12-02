@@ -5,6 +5,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 import re
 import threading
+import time
 from abc import ABC, abstractmethod
 from typing import Any
 
@@ -68,14 +69,23 @@ def compute_upper_avatar_dhash(
 
 
 class SeatAvatarIdentityResolver(PlayerIdentityResolver):
-    """V20.2 identity resolver: async non-blocking RapidOCR -> 'nick:<alnum>' (3b), 0.0 ms blocking in main loop."""
+    """V20.3 identity resolver: async non-blocking RapidOCR with 3x3s retry -> 'nick:<alnum>' (3b)."""
 
-    def __init__(self, ocr_engine: Any = None, async_ocr: bool | None = None) -> None:
+    def __init__(
+        self,
+        ocr_engine: Any = None,
+        async_ocr: bool | None = None,
+        retry_cooldown_sec: float = 3.0,
+        max_retries: int = 3,
+    ) -> None:
         self._ocr_engine = ocr_engine
         self._ocr_load_attempted = ocr_engine is not None
         self._async_ocr = (ocr_engine is None) if async_ocr is None else bool(async_ocr)
+        self._retry_cooldown_sec = float(retry_cooldown_sec)
+        self._max_retries = int(max_retries)
         self._lock = threading.Lock()
         self._nick_cache: dict[tuple[str, int], tuple[str, str | None]] = {}
+        self._retry_state: dict[tuple[str, int], tuple[int, float]] = {}
         self._pending_keys: set[tuple[str, int]] = set()
         self._executor: ThreadPoolExecutor | None = None
         self._closed = False
@@ -118,14 +128,15 @@ class SeatAvatarIdentityResolver(PlayerIdentityResolver):
         if canonical_table is None or canonical_table.size == 0 or seat_id not in (1, 2):
             return None
         th, tw = canonical_table.shape[:2]
-        y1 = max(0, int(0.228 * th))
-        y2 = min(th, int(0.262 * th))
+        # V20.3: Real Stake nick band sits at y=0.248..0.280 right above stack (0.280)
+        y1 = max(0, int(0.248 * th))
+        y2 = min(th, int(0.280 * th))
         if seat_id == 1:
-            x1 = max(0, int(0.265 * tw))
-            x2 = min(tw, int(0.378 * tw))
+            x1 = max(0, int(0.260 * tw))
+            x2 = min(tw, int(0.382 * tw))
         else:
-            x1 = max(0, int(0.622 * tw))
-            x2 = min(tw, int(0.735 * tw))
+            x1 = max(0, int(0.618 * tw))
+            x2 = min(tw, int(0.740 * tw))
         if y2 <= y1 or x2 <= x1:
             return None
         crop = canonical_table[y1:y2, x1:x2]
@@ -137,12 +148,15 @@ class SeatAvatarIdentityResolver(PlayerIdentityResolver):
             return None
         p50 = float(np.percentile(gray, 50))
         p98 = float(np.percentile(gray, 98))
-        if p98 < 150.0 or (p98 - p50) < 25.0:
+        if p98 < 135.0 or (p98 - p50) < 25.0:
             return None
         white_ratio = float(np.mean(gray > 130))
         if white_ratio < 0.01 or white_ratio > 0.85:
             return None
-        return cleaned
+        # 2x cubic upscale + 10 px dark border so RapidOCR DBNet detects short white nicks cleanly
+        upscaled = cv2.resize(cleaned, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
+        pad_val: Any = (26, 26, 26) if upscaled.ndim == 3 else 26
+        return cv2.copyMakeBorder(upscaled, 10, 10, 10, 10, cv2.BORDER_CONSTANT, value=pad_val)
 
     @staticmethod
     def _parse_ocr_nick(raw_result: Any) -> str | None:
@@ -167,12 +181,37 @@ class SeatAvatarIdentityResolver(PlayerIdentityResolver):
         if not texts:
             return None
         cand = " ".join(t.strip() for t in texts if t.strip()).strip()
-        alnum = re.sub(r"[^A-Za-z0-9]", "", cand)
-        if len(alnum) < 3:
+        trimmed = re.sub(r"\.+$", "", cand).strip()
+        alnum = re.sub(r"[^A-Za-z0-9]", "", trimmed)
+        if len(alnum) < 2:
             return None
         if cand.lower().strip() in _ACTION_WORDS or alnum.lower() in _ACTION_WORDS:
             return None
         return cand
+
+    def _record_ocr_outcome(
+        self,
+        cache_key: tuple[str, int],
+        fallback_key: str,
+        nick: str | None,
+    ) -> tuple[str, str | None]:
+        """Store terminal nick hit or advance bounded retry state (max 3 attempts spaced by cooldown)."""
+        now = time.monotonic()
+        with self._lock:
+            self._pending_keys.discard(cache_key)
+            if nick is not None:
+                trimmed = re.sub(r"\.+$", "", nick).strip()
+                norm = re.sub(r"[^a-z0-9]", "", trimmed.lower())
+                res_tuple = (f"nick:{norm}", nick)
+                self._nick_cache[cache_key] = res_tuple
+                self._retry_state.pop(cache_key, None)
+                return res_tuple
+            prev_attempts, _ = self._retry_state.get(cache_key, (0, 0.0))
+            attempts = prev_attempts + 1
+            self._retry_state[cache_key] = (attempts, now + self._retry_cooldown_sec)
+            if attempts >= self._max_retries:
+                self._nick_cache[cache_key] = (fallback_key, None)
+            return (fallback_key, None)
 
     def _run_ocr_task(
         self,
@@ -180,25 +219,18 @@ class SeatAvatarIdentityResolver(PlayerIdentityResolver):
         fallback_key: str,
         clean_crop: np.ndarray,
     ) -> None:
+        nick: str | None = None
         try:
             ocr = self._get_ocr_engine()
-            res_tuple = (fallback_key, None)
             if ocr is not None:
                 try:
                     raw = ocr(clean_crop)
                 except Exception:
                     raw = None
                 nick = self._parse_ocr_nick(raw)
-                if nick is not None:
-                    norm = re.sub(r"[^a-z0-9]", "", nick.lower())
-                    res_tuple = (f"nick:{norm}", nick)
-            with self._lock:
-                self._nick_cache[cache_key] = res_tuple
-                self._pending_keys.discard(cache_key)
         except Exception:
-            with self._lock:
-                self._nick_cache[cache_key] = (fallback_key, None)
-                self._pending_keys.discard(cache_key)
+            nick = None
+        self._record_ocr_outcome(cache_key, fallback_key, nick)
 
     def resolve_player_identity(
         self,
@@ -214,13 +246,21 @@ class SeatAvatarIdentityResolver(PlayerIdentityResolver):
             return fallback_key, None, None
 
         cache_key = (tournament_uid, seat_id)
+        now = time.monotonic()
         with self._lock:
             if cache_key in self._nick_cache:
                 cached_key, cached_name = self._nick_cache[cache_key]
                 return cached_key, avatar_hash, cached_name
-            if self._async_ocr:
-                if cache_key in self._pending_keys or self._closed:
+            retry_info = self._retry_state.get(cache_key)
+            if retry_info is not None:
+                attempts, next_allowed_ts = retry_info
+                if attempts >= self._max_retries:
+                    self._nick_cache[cache_key] = (fallback_key, None)
                     return fallback_key, avatar_hash, None
+                if now < next_allowed_ts:
+                    return fallback_key, avatar_hash, None
+            if self._async_ocr and (cache_key in self._pending_keys or self._closed):
+                return fallback_key, avatar_hash, None
 
         if canonical_table is None:
             return fallback_key, avatar_hash, None
@@ -236,6 +276,9 @@ class SeatAvatarIdentityResolver(PlayerIdentityResolver):
                         ck, cn = self._nick_cache[cache_key]
                         return ck, avatar_hash, cn
                     return fallback_key, avatar_hash, None
+                retry_info = self._retry_state.get(cache_key)
+                if retry_info is not None and (retry_info[0] >= self._max_retries or time.monotonic() < retry_info[1]):
+                    return fallback_key, avatar_hash, None
                 self._pending_keys.add(cache_key)
                 ex = self._get_executor()
             try:
@@ -247,21 +290,15 @@ class SeatAvatarIdentityResolver(PlayerIdentityResolver):
 
         # Synchronous path (when ocr_engine mock injected in tests with async_ocr=False)
         ocr = self._get_ocr_engine()
+        nick: str | None = None
         if ocr is not None:
             try:
                 raw = ocr(clean_crop)
             except Exception:
                 raw = None
             nick = self._parse_ocr_nick(raw)
-            with self._lock:
-                if nick is not None:
-                    norm = re.sub(r"[^a-z0-9]", "", nick.lower())
-                    pkey = f"nick:{norm}"
-                    self._nick_cache[cache_key] = (pkey, nick)
-                    return pkey, avatar_hash, nick
-                self._nick_cache[cache_key] = (fallback_key, None)
-
-        return fallback_key, avatar_hash, None
+        res_key, res_name = self._record_ocr_outcome(cache_key, fallback_key, nick)
+        return res_key, avatar_hash, res_name
 
     def resolve_player_key(
         self,

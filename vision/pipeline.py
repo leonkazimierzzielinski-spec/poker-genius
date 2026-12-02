@@ -355,13 +355,13 @@ class VisionPipeline:
         if seat_idx == 1:
             ax1 = max(0, tx + int(0.288 * tw))
             ax2 = min(fw, tx + int(0.352 * tw))
-            nx1 = max(0, tx + int(0.272 * tw))
-            nx2 = min(fw, tx + int(0.370 * tw))
+            nx1 = max(0, tx + int(0.260 * tw))
+            nx2 = min(fw, tx + int(0.382 * tw))
         else:
             ax1 = max(0, tx + int(0.648 * tw))
             ax2 = min(fw, tx + int(0.712 * tw))
-            nx1 = max(0, tx + int(0.630 * tw))
-            nx2 = min(fw, tx + int(0.728 * tw))
+            nx1 = max(0, tx + int(0.618 * tw))
+            nx2 = min(fw, tx + int(0.740 * tw))
 
         if ay2 <= ay1 or ax2 <= ax1:
             return None
@@ -372,8 +372,8 @@ class VisionPipeline:
             av_crop = cv2.cvtColor(av_crop, cv2.COLOR_GRAY2BGR)
         avatar_sig = cv2.resize(av_crop, (32, 24), interpolation=cv2.INTER_AREA).astype(np.float32)
 
-        ny1 = max(0, ty + int(0.228 * th))
-        ny2 = min(fh, ty + int(0.262 * th))
+        ny1 = max(0, ty + int(0.248 * th))
+        ny2 = min(fh, ty + int(0.280 * th))
         nick_sig = None
         if ny2 > ny1 and nx2 > nx1:
             nick_crop = table_image[ny1:ny2, nx1:nx2]
@@ -715,23 +715,6 @@ class VisionPipeline:
                         pass
             return False
 
-        # Resolve table_id based on hybrid upper-avatar + nick signature if allowed
-        self.last_table_transition_pending = False
-        if allow_table_resolution and table_id == "table_1":
-            s0_pres = _seat_present(0)
-            s1_pres = _seat_present(1)
-            s2_pres = _seat_present(2)
-            has_valid_stacks = (sum(1 for p in (s0_pres, s1_pres, s2_pres) if p) >= 2) if "seat_0_stack" in rois else True
-            table_id = self.resolve_table_id(
-                table_image,
-                effective_rect,
-                default_table_id=table_id,
-                has_anchor=anchor_found,
-                s1_present=s1_pres,
-                s2_present=s2_pres,
-                allow_new_table=has_valid_stacks,
-            )
-
         # 1. Hero actions & active timer bar (evaluated early to gate board cards recognition)
         is_hero_turn = False
         available_actions: list[str] = []
@@ -819,12 +802,34 @@ class VisionPipeline:
             if k in assigned_cards
         ]
 
-        # 4. Pot
+        # 4. Pot (evaluated before table resolution so empty loading/300-300-300 frames cannot spawn tables)
         pot = 0
         if "pot" in rois:
             val = self.digit_ocr.read_int(rois["pot"])
             if val is not None:
                 pot = val
+
+        # Resolve table_id based on hybrid upper-avatar + nick signature if allowed
+        self.last_table_transition_pending = False
+        if allow_table_resolution and table_id == "table_1":
+            s0_pres = _seat_present(0)
+            s1_pres = _seat_present(1)
+            s2_pres = _seat_present(2)
+            has_valid_stacks = (sum(1 for p in (s0_pres, s1_pres, s2_pres) if p) >= 2) if "seat_0_stack" in rois else True
+            has_active_play = (
+                (pot > 0 or len(hero_cards) == 2)
+                if ("pot" in rois or "hero_card_1" in rois)
+                else True
+            )
+            table_id = self.resolve_table_id(
+                table_image,
+                effective_rect,
+                default_table_id=table_id,
+                has_anchor=anchor_found,
+                s1_present=s1_pres,
+                s2_present=s2_pres,
+                allow_new_table=bool(has_valid_stacks and anchor_found and has_active_play),
+            )
 
         # 4. Prize pool (supports decimal currency like $1.50)
         prize_pool: float | int = 0

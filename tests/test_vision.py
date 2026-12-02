@@ -1602,8 +1602,8 @@ def test_same_avatar_different_nick_separates_tables(tmp_path: Path) -> None:
         fr = np.full((600, 1000, 3), 25, dtype=np.uint8)
         cv2.circle(fr, (320, 105), 16, (180, 180, 180), -1)
         cv2.circle(fr, (680, 105), 16, (180, 180, 180), -1)
-        cv2.putText(fr, nick1, (275, 148), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2)
-        cv2.putText(fr, nick2, (635, 148), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2)
+        cv2.putText(fr, nick1, (275, 163), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2)
+        cv2.putText(fr, nick2, (635, 163), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2)
         return fr
 
     fa = _make_frame("PLAYER_ONE", "SHARK_99")
@@ -1755,5 +1755,81 @@ def test_avatar_similarity_handles_3px_shift(tmp_path: Path) -> None:
     s1_shift, _ = pipeline.compute_opponents_signature(f1_shift, effective_rect=rect)
     assert s1_orig is not None and s1_shift is not None
     assert pipeline._avatar_similarity(s1_shift[0], s1_orig[0]) >= 0.76
+
+
+def test_pipeline_does_not_allocate_table_on_zero_pot_loading_animation(tmp_path: Path) -> None:
+    """Verify V20.3: 300/300/300 frame with Pot == 0 and no Hero cards sets allow_new_table=False and creates no table."""
+    cfg_file = tmp_path / "cfg_v203.json"
+    with cfg_file.open("w", encoding="utf-8") as f:
+        json.dump(
+            {
+                "rois": {
+                    "seat_0_stack": [0.46, 0.77, 0.08, 0.04],
+                    "seat_1_stack": [0.27, 0.28, 0.08, 0.04],
+                    "seat_2_stack": [0.63, 0.28, 0.08, 0.04],
+                    "pot": [0.46, 0.36, 0.08, 0.04],
+                    "hero_card_1": [0.44, 0.65, 0.05, 0.09],
+                    "hero_card_2": [0.51, 0.65, 0.05, 0.09],
+                }
+            },
+            f,
+        )
+
+    pipeline = VisionPipeline(config_path=cfg_file)
+    captured_allow_new: list[bool] = []
+    orig_resolve = pipeline.resolve_table_id
+
+    def _spy_resolve(*args, **kwargs):
+        captured_allow_new.append(bool(kwargs.get("allow_new_table", True)))
+        return orig_resolve(*args, **kwargs)
+
+    pipeline.resolve_table_id = _spy_resolve  # type: ignore[method-assign]
+    pipeline.digit_ocr.is_all_in_label = lambda *_a, **_k: False  # type: ignore[method-assign]
+    pipeline.card_recognizer.recognize = lambda *_a, **_k: (None, 0.0)  # type: ignore[method-assign]
+    pipeline.card_recognizer.recognize_candidates = lambda *_a, **_k: []  # type: ignore[method-assign]
+
+    # Loading / 300-300-300 start frame: stacks present (=300), Pot=0, Hero cards=[]
+    pot_mode = {"val": 0}
+
+    def _mock_read_int(roi, **_k):
+        if int(np.max(roi)) >= 150:  # pot marker (tolerates canonical warp interpolation overshoot)
+            return pot_mode["val"]
+        return 300
+
+    pipeline.digit_ocr.read_int = _mock_read_int  # type: ignore[method-assign]
+
+    rect = (0, 0, 1000, 600)
+    f_anim = np.full((600, 1000, 3), 25, dtype=np.uint8)
+    cv2.circle(f_anim, (320, 105), 16, (220, 140, 40), -1)
+    cv2.circle(f_anim, (680, 105), 16, (40, 210, 160), -1)
+    # Mark pot ROI area (0.46..0.54, 0.36..0.40) with value 200 so _mock_read_int reads pot_mode["val"] == 0
+    f_anim[220:235, 470:520] = 200
+
+    for _ in range(4):
+        st = pipeline.process_frame(f_anim, table_id="table_1", table_rect=rect, allow_table_resolution=True, has_anchor=True)
+        assert st.table_id == "table_1"
+
+    assert len(captured_allow_new) == 4
+    assert all(flag is False for flag in captured_allow_new)
+    assert pipeline._table_signatures == {}
+
+    # Now pot > 0 arrives -> 2 frames register table_1
+    pot_mode["val"] = 30
+    pipeline.process_frame(f_anim, table_id="table_1", table_rect=rect, allow_table_resolution=True, has_anchor=True)
+    st_ok = pipeline.process_frame(f_anim, table_id="table_1", table_rect=rect, allow_table_resolution=True, has_anchor=True)
+    assert captured_allow_new[-1] is True
+    assert st_ok.table_id == "table_1"
+    assert "table_1" in pipeline._table_signatures
+
+    # Different avatars with Pot=0 loading animation MUST NOT allocate table_2
+    pot_mode["val"] = 0
+    f_anim2 = np.full((600, 1000, 3), 25, dtype=np.uint8)
+    cv2.rectangle(f_anim2, (300, 88), (340, 118), (30, 50, 240), -1)
+    cv2.rectangle(f_anim2, (660, 88), (700, 118), (240, 50, 200), -1)
+    f_anim2[220:235, 470:520] = 200
+    for _ in range(4):
+        pipeline.process_frame(f_anim2, table_id="table_1", table_rect=rect, allow_table_resolution=True, has_anchor=True)
+    assert set(pipeline._table_signatures.keys()) == {"table_1"}
+
 
 

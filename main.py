@@ -394,6 +394,7 @@ def processing_loop(
     last_spots: dict[str, str] = {}
     tournament_end_confirm: dict[str, int] = {}
     finalized_tournament_tables: set[str] = set()
+    verified_hud_tables: set[str] = set()
     decision_snap_counts: dict[str, dict[str, int]] = {}
     last_known_stacks: dict[str, dict[int, tuple[int, float]]] = {}
     auto_buy_in_state: dict[str, dict[str, Any]] = {}
@@ -491,6 +492,7 @@ def processing_loop(
         last_decision_hero_cards.pop(tid, None)
         tournament_end_confirm.pop(tid, None)
         finalized_tournament_tables.discard(tid)
+        verified_hud_tables.discard(tid)
         decision_snap_counts.pop(tid, None)
         last_known_stacks.pop(tid, None)
         last_hero_stacks.pop(tid, None)
@@ -681,8 +683,20 @@ def processing_loop(
                             has_anchor = True
                             anchor_source = "RIM"
                             slot_info["last_rim_ts"] = time.perf_counter()
+                            slot_info["last_rim_rect"] = table_rect
                     except Exception:
                         table_rect = None
+
+                # 1b. Hold last stable RIM rect up to 2.0 s during brief dim/transition (prevents ICON steal)
+                rim_hold_rect = slot_info.get("last_rim_rect") or slot_info.get("last_stable_rect")
+                if (
+                    table_rect is None
+                    and rim_hold_rect is not None
+                    and (time.perf_counter() - slot_info.get("last_rim_ts", 0.0)) <= 2.0
+                ):
+                    table_rect = rim_hold_rect
+                    has_anchor = True
+                    anchor_source = "RIM_HOLD"
 
                 # 2. NUMER 2: Fallback template anchor matching (dual-anchor unclipped rect)
                 if table_rect is None and frame is not None and frame.size > 0:
@@ -741,16 +755,6 @@ def processing_loop(
                                         anchor_source = "ICON"
                             except Exception:
                                 anchor = None
-
-                # 2b. Hold last stable RIM rect up to 2.0 s during brief dim/transition
-                if (
-                    table_rect is None
-                    and slot_info.get("last_stable_rect") is not None
-                    and (time.perf_counter() - slot_info.get("last_rim_ts", 0.0)) <= 2.0
-                ):
-                    table_rect = slot_info["last_stable_rect"]
-                    has_anchor = True
-                    anchor_source = "RIM_HOLD"
 
                 # 3. NUMER 3: Fallback to raw search region if set
                 if table_rect is None and search_region is not None:
@@ -816,7 +820,7 @@ def processing_loop(
                         table_id=table_id,
                         timestamp_ms=now_ms,
                         table_rect=table_rect,
-                        allow_table_resolution=is_single_window_mode,
+                        allow_table_resolution=(is_single_window_mode and anchor_source in ("RIM", "RIM_HOLD")),
                         has_anchor=has_anchor,
                     )
                 except Exception as exc:
@@ -976,6 +980,10 @@ def processing_loop(
                             is_valid, validation_errors = validator.validate(state)
                     state.is_valid = is_valid
                     if is_valid:
+                        pipe_sigs = getattr(pipeline, "_table_signatures", None)
+                        has_pipe_sig = (resolved_tid in pipe_sigs) if isinstance(pipe_sigs, dict) else True
+                        if anchor_source in ("RIM", "RIM_HOLD", "MANUAL") and has_pipe_sig:
+                            verified_hud_tables.add(resolved_tid)
                         for sid_k, pl_k in (getattr(state, "players", {}) or {}).items():
                             if getattr(pl_k, "stack", None) is not None:
                                 last_known_stacks.setdefault(resolved_tid, {})[sid_k] = (int(pl_k.stack), now_mono)
@@ -1530,7 +1538,7 @@ def processing_loop(
                     if not is_valid:
                         if resolved_tid in last_valid_decisions:
                             last_time, last_dec, last_summary = last_valid_decisions[resolved_tid]
-                            if (now_sec - last_time) < 0.4:
+                            if (now_sec - last_time) < 0.5:
                                 decision = last_dec
                                 scan_summary = last_summary
                     else:
@@ -1544,12 +1552,14 @@ def processing_loop(
                 if logger is not None and hasattr(logger, "log_decision"):
                     logger.log_decision(decision, latency_ms)
 
+                can_emit_hud_card = (not is_live) or (resolved_tid in verified_hud_tables)
+
                 if TableTracker is not None and resolved_tid in trackers:
                     try:
                         trackers[resolved_tid].record_recommendation(
                             decision, getattr(state, "street", "PREFLOP"), getattr(state, "timestamp_ms", 0)
                         )
-                        if hud_bridge is not None and hasattr(hud_bridge, "hand_summary_updated"):
+                        if can_emit_hud_card and hud_bridge is not None and hasattr(hud_bridge, "hand_summary_updated"):
                             h_sum_payload = trackers[resolved_tid].get_hand_summary()
                             skeys_cur = seat_player_keys.get(resolved_tid, {})
                             for sid_n in (1, 2):
@@ -1564,10 +1574,11 @@ def processing_loop(
                     except Exception:
                         pass
 
-                if hud_bridge is not None and hasattr(hud_bridge, "decision_updated"):
+                if can_emit_hud_card and hud_bridge is not None and hasattr(hud_bridge, "decision_updated"):
                     hud_bridge.decision_updated.emit(decision, latency_ms, scan_summary)
 
-                if hud_bridge is not None and hasattr(hud_bridge, "action_bar_updated"):
+                should_emit_action_bar = can_emit_hud_card or (getattr(decision, "action", "WAIT") != "WAIT")
+                if should_emit_action_bar and hud_bridge is not None and hasattr(hud_bridge, "action_bar_updated"):
                     amount_chips = getattr(decision, "sizing_chips", None)
                     sizing_bb = getattr(decision, "sizing_bb", None)
                     act_str_chips = getattr(decision, "action", "WAIT")

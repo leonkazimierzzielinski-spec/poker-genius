@@ -354,7 +354,7 @@ def test_player_identity_uses_nick_key_for_cross_tournament_3b(tmp_path: Path) -
 
     img = np.full((997, 1757, 3), 25, dtype=np.uint8)
     cv2.circle(img, (int(0.32 * 1757), int(0.17 * 997)), 20, (220, 140, 40), -1)
-    cv2.putText(img, "Ahmadzaa", (int(0.27 * 1757), int(0.25 * 997)), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
+    cv2.putText(img, "Ahmadzaa", (int(0.27 * 1757), int(0.272 * 997)), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
 
     pk1, av1, name1 = resolver.resolve_player_identity("tourney_A", 1, img)
     pk2, av2, name2 = resolver.resolve_player_identity("tourney_B", 1, img)
@@ -559,7 +559,7 @@ def test_async_rapidocr_nonblocking_in_main_loop() -> None:
     try:
         img = np.full((997, 1757, 3), 25, dtype=np.uint8)
         cv2.circle(img, (int(0.32 * 1757), int(0.17 * 997)), 20, (220, 140, 40), -1)
-        cv2.putText(img, "QuickHero", (int(0.27 * 1757), int(0.25 * 997)), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
+        cv2.putText(img, "QuickHero", (int(0.27 * 1757), int(0.272 * 997)), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
 
         t0 = time.perf_counter()
         pk1, _av1, name1 = resolver.resolve_player_identity("tourney_async", 1, img)
@@ -714,4 +714,149 @@ def test_stale_virtual_table_auto_cleanup(tmp_path: Path) -> None:
     mock_pipeline.remove_table_signature.assert_any_call("table_1")
     mock_validator.reset_table.assert_any_call("table_1")
     assert "table_1" in removed_hud
+
+
+def test_nick_crop_uses_corrected_y_band_and_2x_upscale_with_padding() -> None:
+    """Verify V20.3: nick crop extracts y=0.248..0.280, upscales 2x and adds 10px padding (>= 60px height)."""
+    img = np.full((997, 1757, 3), 26, dtype=np.uint8)
+    # Upper avatar circle above 0.248 must NOT trigger nick crop on its own
+    cv2.circle(img, (int(0.32 * 1757), int(0.18 * 997)), 25, (240, 240, 240), -1)
+    assert SeatAvatarIdentityResolver._extract_clean_nick_crop(img, 1) is None
+
+    # Real nick positioned inside y=0.248..0.280 right above stack (0.280)
+    cv2.putText(img, "Kowal99", (int(0.27 * 1757), int(0.272 * 997)), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
+    crop = SeatAvatarIdentityResolver._extract_clean_nick_crop(img, 1)
+    assert crop is not None
+    # Canonical height (31..32px) * 2 + 20px border >= 60px
+    assert crop.shape[0] >= 60
+    assert crop.shape[1] >= 400
+
+
+def test_nick_ocr_retries_up_to_3_times_after_transient_none() -> None:
+    """Verify V20.3: transient None retries after cooldown up to 3 attempts instead of freezing on 1st fail."""
+    img = np.full((997, 1757, 3), 26, dtype=np.uint8)
+    cv2.putText(img, "RetryKid", (int(0.27 * 1757), int(0.272 * 997)), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
+
+    # 1. Transient None on 1st call -> cooldown respected -> succeeds on 2nd attempt
+    flaky_calls = {"n": 0}
+
+    def flaky_ocr(_crop: np.ndarray):
+        flaky_calls["n"] += 1
+        if flaky_calls["n"] == 1:
+            return None
+        return ([([[0, 0], [60, 0], [60, 16], [0, 16]], "RetryKid", 0.99)], 0.01)
+
+    r1 = SeatAvatarIdentityResolver(ocr_engine=flaky_ocr, async_ocr=False, retry_cooldown_sec=0.05)
+    pk1, _, nm1 = r1.resolve_player_identity("t_retry", 1, img)
+    assert pk1 == "t_retry:S1" and nm1 is None
+    assert flaky_calls["n"] == 1
+
+    # Immediate call before cooldown must NOT invoke OCR
+    pk_fast, _, _ = r1.resolve_player_identity("t_retry", 1, img)
+    assert pk_fast == "t_retry:S1"
+    assert flaky_calls["n"] == 1
+
+    time.sleep(0.10)
+    pk2, _, nm2 = r1.resolve_player_identity("t_retry", 1, img)
+    assert pk2 == "nick:retrykid"
+    assert nm2 == "RetryKid"
+    assert flaky_calls["n"] == 2
+
+    # 2. Always-failing OCR stops after exactly 3 attempts
+    fail_mock = MagicMock(return_value=None)
+    r2 = SeatAvatarIdentityResolver(ocr_engine=fail_mock, async_ocr=False, retry_cooldown_sec=0.01, max_retries=3)
+    for _ in range(5):
+        pk_f, _, nm_f = r2.resolve_player_identity("t_fail", 1, img)
+        assert pk_f == "t_fail:S1" and nm_f is None
+        time.sleep(0.04)
+    assert fail_mock.call_count == 3
+
+
+def test_unverified_invalid_icon_frame_never_creates_hud_table_card(monkeypatch) -> None:
+    """Verify V20.3: INVALID ICON lobby frame (is_valid=False, Prize=$0) never creates a ghost HUD card."""
+    from PySide6.QtWidgets import QApplication
+    import main as main_mod
+    from core.contracts import Decision
+    from ui.hud import HudBridge, HudOverlay
+
+    app = QApplication.instance() or QApplication([])
+    bridge = HudBridge()
+    hud = HudOverlay(bridge=bridge)
+
+    emitted_cards: list[Decision] = []
+    bridge.decision_updated.connect(
+        lambda d, *_: emitted_cards.append(d) if getattr(d, "reason", "") != "Szukam stołu Stake..." else None
+    )
+
+    frame_q: queue.Queue = queue.Queue()
+    stop_ev = threading.Event()
+    trackers: dict = {}
+
+    state_icon_ghost = TableState(
+        table_id="table_1",
+        timestamp_ms=1000,
+        prize_pool=0,
+        small_blind=10,
+        big_blind=20,
+        pot=0,
+        hero_cards=[],
+        board_cards=[],
+        street="WAITING_FOR_TURN",
+        is_hero_turn=False,
+        available_actions=[],
+        players={0: PlayerState(0, 11, 0, False)},
+        is_valid=False,
+    )
+
+    allow_res_flags: list[bool] = []
+
+    def _mock_proc(_img, allow_table_resolution=False, **_kwargs):
+        allow_res_flags.append(bool(allow_table_resolution))
+        return state_icon_ghost
+
+    mock_pipeline = MagicMock()
+    mock_pipeline.anchor_template = np.ones((20, 20, 3), dtype=np.uint8)
+    mock_pipeline.right_anchor_template = None
+    mock_pipeline.anchor_threshold = 0.7
+    mock_pipeline.canonical_table_size = (1757, 997)
+    mock_pipeline.table_offset_rel = [0.0, 0.0, 1.0, 1.0]
+    mock_pipeline._last_canonical_table = None
+    mock_pipeline._table_signatures = {}
+    mock_pipeline.last_table_transition_pending = False
+    mock_pipeline.last_evicted_table_id = None
+    mock_pipeline.process_frame.side_effect = _mock_proc
+
+    mock_validator = MagicMock()
+    mock_validator.validate.return_value = (False, ["Chip conservation failed: 11 != 900"])
+
+    # Force ICON fallback (no RIM found, ICON match returns blue-felt rect)
+    monkeypatch.setattr(main_mod, "find_golden_rim", lambda *a, **k: None)
+    monkeypatch.setattr(main_mod, "find_anchor", lambda *a, **k: (50, 50, 20, 20))
+    monkeypatch.setattr(main_mod, "compute_unclipped_table_rect", lambda *a, **k: (100, 100, 800, 500))
+    monkeypatch.setattr(main_mod, "verify_table_rect_has_blue_felt", lambda *a, **k: True)
+
+    t = threading.Thread(
+        target=processing_loop,
+        args=(frame_q, mock_pipeline, mock_validator, trackers, None, None, None, None, None, bridge, stop_ev),
+        kwargs={"headless": True, "is_live": True},
+        daemon=True,
+    )
+    t.start()
+
+    for _ in range(3):
+        frame_q.put(np.zeros((720, 1280, 3), dtype=np.uint8))
+        time.sleep(0.03)
+    time.sleep(0.15)
+    app.processEvents()
+
+    stop_ev.set()
+    frame_q.put(None)
+    t.join(timeout=2.0)
+
+    assert len(allow_res_flags) == 3
+    assert all(f is False for f in allow_res_flags)
+    assert emitted_cards == []
+    assert "table_1" not in hud.table_widgets
+    hud.close()
+
 

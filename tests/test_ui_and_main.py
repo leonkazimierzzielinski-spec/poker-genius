@@ -1851,7 +1851,7 @@ def test_processing_loop_live_no_unbound_spot_and_keeps_sizing() -> None:
         frame_q.put(dummy_frame)
 
     start_wait = time.time()
-    while len(captured_decisions) < 4 and time.time() - start_wait < 3.0:
+    while len(captured_decisions) < 3 and time.time() - start_wait < 3.0:
         app.processEvents()
         time.sleep(0.05)
 
@@ -1860,24 +1860,23 @@ def test_processing_loop_live_no_unbound_spot_and_keeps_sizing() -> None:
     t.join(timeout=2.0)
 
     assert not t.is_alive(), "processing_loop thread should have stopped cleanly"
-    assert len(captured_decisions) == 4
-
-    # Frame 0: Invalid / no cards -> WAIT (no UnboundLocalError on spot or now_sec)
-    assert captured_decisions[0].action == "WAIT"
+    # Frame 0 (Invalid / unverified) is suppressed from HUD by V20.3 verified_hud_tables gate;
+    # Frames 1..3 produce the 3 post-verification HUD decisions without UnboundLocalError.
+    assert len(captured_decisions) == 3
 
     # Frame 1: Hero turn frame 1 (confirming via DecisionLock) -> WAIT ("Skanowanie sytuacji...")
-    assert captured_decisions[1].action == "WAIT"
-    assert "Skanowanie sytuacji..." in (captured_decisions[1].reason or "")
+    assert captured_decisions[0].action == "WAIT"
+    assert "Skanowanie sytuacji..." in (captured_decisions[0].reason or "")
 
     # Frame 2: Hero turn frame 2 (locked decision computed) -> BET_30 with quantized sizing
+    assert captured_decisions[1].action == "BET_30"
+    assert captured_decisions[1].sizing_bb == 1
+    assert captured_decisions[1].sizing_chips == 20
+
+    # Frame 3: Hero turn frame 3 (from DecisionLock cache) -> SIZING PRESERVED!
     assert captured_decisions[2].action == "BET_30"
     assert captured_decisions[2].sizing_bb == 1
     assert captured_decisions[2].sizing_chips == 20
-
-    # Frame 3: Hero turn frame 3 (from DecisionLock cache) -> SIZING PRESERVED!
-    assert captured_decisions[3].action == "BET_30"
-    assert captured_decisions[3].sizing_bb == 1
-    assert captured_decisions[3].sizing_chips == 20
 
 
 def test_hero_all_in_stack_zero_returns_wait_not_all_in_zero() -> None:
